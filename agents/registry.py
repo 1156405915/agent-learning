@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from agents.daily_news.agent import run as run_daily_news
+from agents.telegraph_monitor.agent import run as run_telegraph_monitor
 from core.config import Settings
 
 
@@ -33,6 +34,14 @@ AGENT_REGISTRY: dict[str, AgentSpec] = {
         default_cron="0 8 * * *",
         doc_path="docs/agents/01-daily-news.md",
         runner=run_daily_news,
+    ),
+    "telegraph_monitor": AgentSpec(
+        name="telegraph_monitor",
+        title="7×24 突发重磅电报采集推送 Agent",
+        description="并发拉取财联社/同花顺/富途快讯写入 SQLite，经本地漏斗与 DeepSeek 定级推演 A 股板块后实时推 S/A 级飞书卡片。",
+        default_cron="*/5 * * * *",
+        doc_path="docs/agents/02-telegraph-monitor.md",
+        runner=run_telegraph_monitor,
     ),
 }
 

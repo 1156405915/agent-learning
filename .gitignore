@@ -17,3 +17,6 @@ __pycache__/
 .env.*
 !.env.example
 quant/.cache/
+data/*.db
+data/*.db-wal
+data/*.db-shm

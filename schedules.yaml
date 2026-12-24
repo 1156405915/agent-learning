@@ -5,13 +5,12 @@
 timezone: Asia/Shanghai
 
 jobs:
-  daily_news:
+  telegraph_monitor:
     enabled: true
+    cron: "*/5 * * * *"      # 每 5 分钟采集财联社/同花顺/富途快讯入库，S/A 级重磅实时推飞书（23:30~07:30 自动静默）
+    description: "7×24 财经快讯采集入库与突发重磅电报推送"
+
+  daily_news:
+    enabled: false           # 若已停掉 RSSHub 容器可保持 false，后续可升级为直接读取本地 SQLite 新闻库生成早报
     cron: "0 8 * * *"        # 每天早上 08:00 自动推送新闻简报
     description: "每日早间新闻简报（政策 / 财经 / 科技）"
-
-  # 后续新增 Agent 示例（取消注释并在 agents/registry.py 注册即可）：
-  # tech_hotspot:
-  #   enabled: true
-  #   cron: "0 20 * * *"     # 每天晚上 20:00 推送科技晚报
-  #   description: "晚间科技与开源热榜速递"

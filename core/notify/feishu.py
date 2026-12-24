@@ -118,3 +118,81 @@ class FeishuNotifier:
                 "未配置有效的飞书推送凭证（FEISHU_APP_ID/FEISHU_APP_SECRET 或 FEISHU_WEBHOOK_URL），"
                 "本地调试可使用 --dry-run 跳过推送。"
             )
+
+    def send_card(
+        self,
+        title: str,
+        markdown_body: str,
+        *,
+        header_template: str = "red",
+        receive_id: str | None = None,
+        receive_id_type: str | None = None,
+    ) -> None:
+        """
+        发送飞书彩色标题交互式 Markdown 卡片（如 S级突发用 red 红头、A级催化用 orange 橙头）。
+        同时兼容飞书开放平台自建应用与群自定义机器人 Webhook 双通道。
+        """
+        card_payload = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "template": header_template,
+                "title": {"tag": "plain_text", "content": title},
+            },
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": markdown_body,
+                }
+            ],
+        }
+
+        delivered = False
+
+        # 通道 1：飞书开放平台自建应用发送 interactive 卡片
+        if self.app_id and self.app_secret and not self.app_id.startswith("cli_在这里"):
+            token = self._get_tenant_access_token()
+            target_id = receive_id or self.default_receive_id
+            target_type = receive_id_type or self.default_receive_id_type
+
+            resp = requests.post(
+                "https://open.feishu.cn/open-apis/im/v1/messages",
+                params={"receive_id_type": target_type},
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "receive_id": target_id,
+                    "msg_type": "interactive",
+                    "content": json.dumps(card_payload, ensure_ascii=False),
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            res_json = resp.json()
+            if res_json.get("code") != 0:
+                raise RuntimeError(f"飞书应用卡片消息发送失败: {res_json}")
+            logger.info("飞书自建应用卡片消息发送成功 | title=%s", title)
+            delivered = True
+
+        # 通道 2：飞书群自定义机器人 Webhook 发送 interactive 卡片
+        if self.webhook_url:
+            body: dict = {
+                "msg_type": "interactive",
+                "card": card_payload,
+            }
+            if self.webhook_secret:
+                ts = str(int(time.time()))
+                body["timestamp"] = ts
+                body["sign"] = self._build_webhook_sign(ts, self.webhook_secret)
+
+            wh_resp = requests.post(self.webhook_url, json=body, timeout=15)
+            wh_resp.raise_for_status()
+            wh_json = wh_resp.json()
+            if wh_json.get("code", 0) != 0:
+                raise RuntimeError(f"飞书 Webhook 卡片消息发送失败: {wh_json}")
+            logger.info("飞书 Webhook 卡片消息发送成功 | title=%s", title)
+            delivered = True
+
+        if not delivered:
+            raise ValueError(
+                "未配置有效的飞书推送凭证（FEISHU_APP_ID/FEISHU_APP_SECRET 或 FEISHU_WEBHOOK_URL），"
+                "本地调试可使用 --dry-run 跳过推送。"
+            )

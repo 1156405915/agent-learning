@@ -55,6 +55,10 @@ class Settings:
     feishu_receive_id_type: str
     feishu_webhook_url: str
     feishu_webhook_secret: str
+    news_db_path: Path
+    telegraph_push_levels: tuple[str, ...]
+    quiet_hours_start: str
+    quiet_hours_end: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -77,6 +81,17 @@ class Settings:
             feishu_receive_id_type=os.getenv("FEISHU_RECEIVE_ID_TYPE", "chat_id").strip(),
             feishu_webhook_url=os.getenv("FEISHU_WEBHOOK_URL", "").strip(),
             feishu_webhook_secret=os.getenv("FEISHU_WEBHOOK_SECRET", "").strip(),
+            news_db_path=Path(
+                os.getenv("NEWS_DB_PATH", str(PROJECT_ROOT / "data" / "news.db"))
+            ),
+            telegraph_push_levels=tuple(
+                x.strip().upper()
+                for x in os.getenv("TELEGRAPH_PUSH_LEVELS", "S,A").split(",")
+                if x.strip()
+            ),
+            # 夜间免打扰静默窗口（默认 23:30 ~ 次日 07:30 只采集入库，不推送飞书响铃）
+            quiet_hours_start=os.getenv("TELEGRAPH_QUIET_START", "23:30").strip(),
+            quiet_hours_end=os.getenv("TELEGRAPH_QUIET_END", "07:30").strip(),
         )
 
 
