@@ -12,10 +12,11 @@ services:
         max-size: "20m"
         max-file: "3"
     volumes:
-      # 持久化挂载 SQLite 新闻数据库目录，确保容器重启或升级镜像后历史入库快讯永久保留
+      # 持久化挂载 SQLite 新闻与个人持仓数据库目录，确保容器重启后数据永久保留
       - ./data:/app/data
-      # 挂载代码与调度表：日常修改提示词、新增 Agent 或调整定时时间无需重新 build 镜像
+      # 挂载核心模块、量化工具与调度配置：日常改代码或调定时策略直接 restart 生效
       - ./core:/app/core:ro
       - ./agents:/app/agents:ro
+      - ./quant:/app/quant:ro
       - ./main.py:/app/main.py:ro
       - ./schedules.yaml:/app/schedules.yaml:ro

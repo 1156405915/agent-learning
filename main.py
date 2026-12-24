@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-agent-learning 多 Agent 统一命令行与定时调度入口。
-支持三种运行方式：
-  1. 查看所有已注册 Agent：   python main.py list
-  2. 手动单次运行指定 Agent： python main.py run daily_news [--dry-run] [--collect-only]
-  3. 启动容器常驻定时调度器： python main.py serve [--config schedules.yaml]
+agent-learning 多 Agent 统一命令行、飞书双向机器人与定时调度入口。
+支持四种运行方式：
+  1. 查看所有已注册 Agent：      python main.py list
+  2. 手动单次运行指定 Agent：    python main.py run telegraph_monitor [--dry-run] [--collect-only]
+  3. 单独启动飞书双向指令机器人：python main.py bot
+  4. 启动容器常驻调度+双向机器人：python main.py serve [--config schedules.yaml] [--no-bot]
 """
 
 from __future__ import annotations
@@ -71,14 +72,27 @@ def _safe_scheduled_run(agent_name: str) -> None:
         logger.exception("定时任务执行异常 | agent=%s", agent_name)
 
 
-def cmd_serve(config_file: str) -> int:
+def cmd_bot() -> int:
+    """单独在前台启动飞书长连接双向指令中心，便于本地交互联调。"""
+    from core.bot.feishu_ws import FeishuBotServer
+
+    settings = Settings.from_env()
+    bot_server = FeishuBotServer(settings)
+    bot_server.start_blocking()
+    return 0
+
+
+def cmd_serve(config_file: str, *, disable_bot: bool = False) -> int:
     """
-    启动基于 APScheduler 的常驻进程调度器，作为 Docker 容器主进程托管所有定时 Agent。
+    启动基于 APScheduler 的常驻进程调度器，并默认在同一进程后台线程中拉起飞书长连接双向指令机器人。
     """
     from apscheduler.schedulers.blocking import BlockingScheduler
     from apscheduler.triggers.cron import CronTrigger
+    from core.bot.feishu_ws import FeishuBotServer
 
     settings = Settings.from_env()
+    if not disable_bot:
+        FeishuBotServer(settings).start_in_daemon_thread()
     cfg_path = Path(config_file)
     if not cfg_path.is_absolute():
         cfg_path = PROJECT_ROOT / cfg_path
@@ -152,11 +166,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="仅采集模式：只测试数据源拉取、清洗与去重，不调用 LLM 与飞书",
     )
 
-    serve_parser = subparsers.add_parser("serve", help="启动常驻定时调度器（Docker 容器默认入口）")
+    subparsers.add_parser("bot", help="单独启动飞书长连接双向指令中心（前台常驻监听）")
+
+    serve_parser = subparsers.add_parser("serve", help="启动常驻定时调度器 + 飞书双向机器人（Docker 容器默认入口）")
     serve_parser.add_argument(
         "--config",
         default="schedules.yaml",
         help="定时任务配置文件路径（默认 schedules.yaml）",
+    )
+    serve_parser.add_argument(
+        "--no-bot",
+        action="store_true",
+        help="仅启动定时调度任务，不启动飞书双向长连接监听",
     )
     return parser
 
@@ -170,8 +191,10 @@ def main() -> int:
         return cmd_list()
     if args.command == "run":
         return cmd_run(args.agent, dry_run=args.dry_run, collect_only=args.collect_only)
+    if args.command == "bot":
+        return cmd_bot()
     if args.command == "serve":
-        return cmd_serve(args.config)
+        return cmd_serve(args.config, disable_bot=args.no_bot)
     return 1
 
 

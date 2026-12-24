@@ -23,8 +23,13 @@ from datetime import date, datetime, timedelta
 import json
 import logging
 from pathlib import Path
-import akquant as aq
-from akquant import Strategy
+# 容错导入 akquant：Docker 线上轻量容器仅跑实盘全市场选股时无需安装重型回测引擎，仅 --backtest 模式需要
+try:
+    import akquant as aq
+    from akquant import Strategy
+except ImportError:
+    aq = None  # type: ignore[assignment]
+    Strategy = object  # type: ignore[assignment,misc]
 import akshare as ak
 import numpy as np
 import pandas as pd
@@ -657,38 +662,29 @@ def print_current_live_picks(
         )
 
 
-def run_full_market_live_scanner(top_n: int) -> None:
+def query_full_market_smallcap_picks(top_n: int = 6) -> dict:
     """
-    【日常默认模式 —— 场景 1】：全 A 股（约 3,950 只沪深主板+创业板非 ST）无死角实盘扫描。
-
-    执行漏斗（全程约 8~15 秒）：
-      1. 拉取全市场 3,950 只普通 A 股实时盘口，先按【在交易 + 股价>=2.5元 + PE(TTM)>0 + PB>0 + 未涨停】初筛；
-      2. 按实时总市值从小到大排序，锁定全市场市值最小的 100 只微盘候选股；
-      3. 并发核验【最近年报营收>=3亿 & 扣非>0 & ROE>=1.5%】+【最新季报归母&扣非双盈利】双重排雷；
-      4. 剔除近 20 日已暴涨超 35% 的高位妖股，输出最终 Top N 最小市值真盈利股及所属行业、核心概念。
+    可编程调用的全 A 股无死角盈利小市值选股核心函数（同时供命令行打印与飞书机器人卡片复用）。
+    返回包含日历预警文案、扫描统计与最终入选股票详情列表的字典。
     """
     today_dt = datetime.now()
     today_iso = today_dt.strftime("%Y-%m-%d")
-    print(f"\n================ 🌍 全 A 股无死角盈利小市值实盘选股器（截至 {today_iso}） ================")
 
+    calendar_warning = ""
     if today_dt.month in EMPTY_MONTHS:
-        print(
-            f"  🛡️ 【当前处于 {today_dt.month} 月财报暴雷空仓避险窗口！】\n"
-            f"     实盘标准动作：清仓全部小盘股，满仓停泊 国债ETF({BOND_ETF_CODE}) 或持有现金，静待次月初重返市场！\n"
+        calendar_warning = (
+            f"🛡️ 当前处于 {today_dt.month} 月财报暴雷空仓窗口！按策略铁律本月宜清仓小盘股、停泊国债ETF({BOND_ETF_CODE})避险。"
         )
     elif today_dt.month in (12, 3) and today_dt.day >= 20:
         next_empty = 1 if today_dt.month == 12 else 4
-        print(
-            f"  ⚠️ 【重要日历预警】：今天是 {today_iso}，距离 {next_empty} 月财报业绩预告暴雷季仅剩最后几个交易日！\n"
-            f"     按本策略铁律，月底最后一个交易日收盘前需清仓小市值个股，切入 国债ETF({BOND_ETF_CODE}) 避险整整一个月！\n"
+        calendar_warning = (
+            f"⚠️ 今天是 {today_iso}，距 {next_empty} 月业绩预告暴雷季仅剩最后几个交易日！月底收盘前注意切入国债ETF({BOND_ETF_CODE})避险。"
         )
 
-    print("[1/3] 正在加载全 A 股（主板+创业板非 ST）代码库并并发拉取实时总市值...")
     all_pairs = load_all_ashare_main_chinext_codes()
     all_codes = [c for c, _ in all_pairs]
     mv_info = fetch_batch_current_mv(all_codes)
 
-    # 第一层盘口初筛：有成交(非停牌)、股价>=2.5元、滚动市盈率PE(TTM)>0(近4季累计盈利)、市净率PB>0(净资产为正)、未封涨跌停
     pre_candidates: list[tuple[str, float]] = []
     for code, info in mv_info.items():
         limit_pct = 19.4 if code.startswith("30") else 9.6
@@ -701,16 +697,9 @@ def run_full_market_live_scanner(top_n: int) -> None:
         pre_candidates.append((code, info["total_mv_yi"]))
 
     pre_candidates.sort(key=lambda x: x[1])
-    # 取全市场总市值最小的 100 只滚动盈利微盘股做深度财报排雷（足够选出前 6~20 名且仅需 2~3 秒）
     probe_size = max(100, top_n * 8)
     smallest_codes = [c for c, _ in pre_candidates[:probe_size]]
-    print(
-        f"      全市场共扫描 {len(mv_info)} 只主板/创业板非 ST 股票 -> "
-        f"盘口初筛(PE_TTM>0 & PB>0 & 非停牌低价)通过 {len(pre_candidates)} 只 -> "
-        f"提取全市场市值最小的前 {len(smallest_codes)} 只微盘股进入深度财报排雷..."
-    )
 
-    print("[2/3] 正在并发执行【年报营收>=3亿 & 扣非>0 + 最新季报双盈利】双重排雷...")
     fin_passed_map: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=12) as pool:
         fut_map = {pool.submit(inspect_live_double_financial_safe, c): c for c in smallest_codes}
@@ -719,13 +708,7 @@ def run_full_market_live_scanner(top_n: int) -> None:
             if res_fin is not None:
                 fin_passed_map[c] = res_fin
 
-    # 按总市值从小到大逐只检查近 20 日涨幅是否过热，凑齐 top_n 只即停，兼顾零追高与极速响应
     ordered_fin_safe = [c for c in smallest_codes if c in fin_passed_map]
-    print(
-        f"      前 {len(smallest_codes)} 只最小市值候选股中，通过【年报+最新季报】双重盈利排雷共 {len(ordered_fin_safe)} 只。"
-    )
-    print(f"[3/3] 正在校验近 20 日防追高涨幅阈值 (<={MAX_20D_SURGE*100:.0f}%) 并穿透所属行业与核心概念...")
-
     final_picks: list[tuple[str, float]] = []
     skipped_overheat: list[str] = []
     for c in ordered_fin_safe:
@@ -743,22 +726,61 @@ def run_full_market_live_scanner(top_n: int) -> None:
         for fut, c in fut_map.items():
             concept_map[c] = fut.result()
 
-    if skipped_overheat:
-        print(f"      🛑 已自动跳过近期暴涨过热股：{', '.join(skipped_overheat)}")
-
-    print(f"\n  🏆 全 A 股无死角市值最小 Top {len(final_picks)} 双重排雷盈利股名单：")
-    for idx, (code, ret20) in enumerate(final_picks, 1):
+    picks_detail: list[dict] = []
+    for code, ret20 in final_picks:
         info = mv_info[code]
         fin = fin_passed_map[code]
         industry, concepts = concept_map.get(code, ("未知行业", []))
-        concept_str = "、".join(concepts) if concepts else "常规主业（无热门题材标签）"
+        picks_detail.append({
+            "code": code,
+            "name": info["name"],
+            "price": info["price_now"],
+            "pct": info["pct_now"],
+            "total_mv_yi": info["total_mv_yi"],
+            "circ_mv_yi": info["circ_mv_yi"],
+            "pe_ttm": info["pe_ttm_now"],
+            "ret20_pct": ret20 * 100.0,
+            "fin": fin,
+            "industry": industry,
+            "concepts": concepts,
+        })
+
+    return {
+        "date": today_iso,
+        "calendar_warning": calendar_warning,
+        "scanned_total": len(mv_info),
+        "pre_passed": len(pre_candidates),
+        "fin_safe_in_probe": len(ordered_fin_safe),
+        "skipped_overheat": skipped_overheat,
+        "picks": picks_detail,
+    }
+
+
+def run_full_market_live_scanner(top_n: int) -> None:
+    """命令行打印版全 A 股无死角盈利小市值实盘选股器。"""
+    print(f"\n================ 🌍 全 A 股无死角盈利小市值实盘选股器 ================")
+    print("正在并发扫描全 A 股 ~3,950 只主板/创业板实时市值与年报+最新季报双重排雷，请稍候...")
+    res = query_full_market_smallcap_picks(top_n)
+    if res["calendar_warning"]:
+        print(f"  {res['calendar_warning']}\n")
+    print(
+        f"  📊 漏斗统计：全市场扫描 {res['scanned_total']} 只 -> 盘口盈利初筛 {res['pre_passed']} 只 -> "
+        f"最小前 100 只中双重财报排雷通过 {res['fin_safe_in_probe']} 只"
+    )
+    if res["skipped_overheat"]:
+        print(f"  🛑 已跳过近期过热股：{', '.join(res['skipped_overheat'])}")
+
+    print(f"\n  🏆 全 A 股无死角市值最小 Top {len(res['picks'])} 双重排雷盈利股名单：")
+    for idx, p in enumerate(res["picks"], 1):
+        fin = p["fin"]
+        concept_str = "、".join(p["concepts"]) if p["concepts"] else "常规主业（无热门题材标签）"
         print(
-            f"  {idx:>2}. {info['name']} ({code}) | 现价={info['price_now']:.2f} 元 ({info['pct_now']:+.2f}%) | "
-            f"总市值=【{info['total_mv_yi']:.2f} 亿】(流通 {info['circ_mv_yi']:.2f} 亿) | "
-            f"PE(TTM)={info['pe_ttm_now']:.1f} | 近20日={ret20*100:+.1f}%\n"
+            f"  {idx:>2}. {p['name']} ({p['code']}) | 现价={p['price']:.2f} 元 ({p['pct']:+.2f}%) | "
+            f"总市值=【{p['total_mv_yi']:.2f} 亿】(流通 {p['circ_mv_yi']:.2f} 亿) | "
+            f"PE(TTM)={p['pe_ttm']:.1f} | 近20日={p['ret20_pct']:+.1f}%\n"
             f"      📊 财报排雷：{fin['annual_title']}营收 {fin['annual_rev_yi']:.2f} 亿 / 扣非 {fin['annual_deduct_wan']:.0f} 万 "
             f"(ROE {fin['annual_roe']:.1f}%)  ｜  {fin['latest_q_title']}营收 {fin['latest_q_rev_yi']:.2f} 亿 / 扣非 +{fin['latest_q_deduct_wan']:.0f} 万\n"
-            f"      🏷️ 所属行业：【{industry}】 | 核心概念：{concept_str}"
+            f"      🏷️ 所属行业：【{p['industry']}】 | 核心概念：{concept_str}"
         )
 
 

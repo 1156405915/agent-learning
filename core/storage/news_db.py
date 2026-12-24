@@ -110,6 +110,14 @@ class NewsRepository:
                     ON news_flashes(is_pushed, created_at);
                 CREATE INDEX IF NOT EXISTS idx_news_flashes_importance
                     ON news_flashes(importance, published_at);
+
+                CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                    code         TEXT PRIMARY KEY,
+                    name         TEXT NOT NULL DEFAULT '',
+                    shares       INTEGER NOT NULL DEFAULT 1000,
+                    cost_price   REAL NOT NULL DEFAULT 0.0,
+                    updated_at   TEXT NOT NULL
+                );
                 """
             )
 
@@ -345,3 +353,58 @@ class NewsRepository:
             "deleted_noise": deleted_noise,
             "deleted_normal": deleted_normal,
         }
+
+    # ==================== 个人持仓管理（供飞书机器人双向指令读写） ====================
+
+    def upsert_holding(self, code: str, name: str, shares: int, cost_price: float) -> None:
+        """新增或更新单只持仓股的股数与成本价，供飞书指令随时维护个人持仓。"""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_code = code.strip().zfill(6)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO portfolio_holdings (code, name, shares, cost_price, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    name = excluded.name,
+                    shares = excluded.shares,
+                    cost_price = excluded.cost_price,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_code, name.strip(), int(shares), float(cost_price), now_str),
+            )
+
+    def remove_holding(self, code: str) -> bool:
+        """从持仓表中移除指定股票代码，返回是否实际删除了记录。"""
+        clean_code = code.strip().zfill(6)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM portfolio_holdings WHERE code = ?", (clean_code,))
+            return (cur.rowcount or 0) > 0
+
+    def list_holdings(self) -> list[dict]:
+        """按更新时间倒序读取当前记录的全部持仓股票。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT code, name, shares, cost_price, updated_at
+                FROM portfolio_holdings
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_recent_news_context(self, limit: int = 20) -> list[dict]:
+        """提取库中最新入库的高价值或待评财经快讯，作为飞书自由问答的实时市场背景上下文。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT source_name, title, content, published_at, importance, sectors_json, impact_reason
+                FROM news_flashes
+                WHERE filter_status != 'RULE_SKIPPED'
+                  AND importance != 'NOISE'
+                ORDER BY published_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]

@@ -59,6 +59,7 @@ class Settings:
     telegraph_push_levels: tuple[str, ...]
     quiet_hours_start: str
     quiet_hours_end: str
+    enable_feishu_bot: bool
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -92,6 +93,8 @@ class Settings:
             # 夜间免打扰静默窗口（默认 23:30 ~ 次日 07:30 只采集入库，不推送飞书响铃）
             quiet_hours_start=os.getenv("TELEGRAPH_QUIET_START", "23:30").strip(),
             quiet_hours_end=os.getenv("TELEGRAPH_QUIET_END", "07:30").strip(),
+            enable_feishu_bot=os.getenv("ENABLE_FEISHU_BOT", "true").strip().lower()
+            not in ("0", "false", "no"),
         )
 
 
