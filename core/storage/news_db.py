@@ -78,45 +78,51 @@ class NewsRepository:
             conn.close()
 
     def _init_schema(self) -> None:
-        """初始化快讯主表与高频查询索引（幂等执行）。"""
+        """初始化快讯表、个人持仓表及查询索引，可重复执行。"""
         with self._connect() as conn:
             conn.executescript(
                 """
+                -- 财经快讯：保留采集原文、筛选结果和飞书推送记录。
                 CREATE TABLE IF NOT EXISTS news_flashes (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    dedup_hash      TEXT NOT NULL UNIQUE,
-                    source          TEXT NOT NULL,
-                    source_name     TEXT NOT NULL,
-                    title           TEXT NOT NULL,
-                    content         TEXT NOT NULL,
-                    url             TEXT NOT NULL DEFAULT '',
-                    published_at    TEXT NOT NULL,
-                    filter_status   TEXT NOT NULL DEFAULT 'NEW',
-                    skip_reason     TEXT NOT NULL DEFAULT '',
-                    importance      TEXT NOT NULL DEFAULT '',
-                    sentiment       TEXT NOT NULL DEFAULT '',
-                    sectors_json    TEXT NOT NULL DEFAULT '[]',
-                    impact_reason   TEXT NOT NULL DEFAULT '',
-                    is_pushed       INTEGER NOT NULL DEFAULT 0,
-                    pushed_at       TEXT NOT NULL DEFAULT '',
-                    created_at      TEXT NOT NULL
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,  -- 本地快讯编号，用于回写评级和推送结果
+                    dedup_hash      TEXT NOT NULL UNIQUE,              -- 来源与清洗后文本生成的指纹，用于同源去重
+                    source          TEXT NOT NULL,                     -- 来源标识，如 cls、ths、futu
+                    source_name     TEXT NOT NULL,                     -- 展示用来源名称，如财联社电报
+                    title           TEXT NOT NULL,                     -- 快讯标题，来源无标题时取正文首句
+                    content         TEXT NOT NULL,                     -- 快讯正文
+                    url             TEXT NOT NULL DEFAULT '',          -- 原文链接，未提供时留空
+                    published_at    TEXT NOT NULL,                     -- 来源发布时间，用于按新闻发生先后排序
+                    filter_status   TEXT NOT NULL DEFAULT 'NEW',       -- NEW 待处理，RULE_SKIPPED 规则跳过，LLM_SCORED 已评级
+                    skip_reason     TEXT NOT NULL DEFAULT '',          -- 跳过评级的原因，如跨来源重复
+                    importance      TEXT NOT NULL DEFAULT '',          -- 重要等级：S、A、B 或 NOISE（噪音），未评级时留空
+                    sentiment       TEXT NOT NULL DEFAULT '',          -- 市场影响：BULL 利多，BEAR 利空，NEUTRAL 中性
+                    sectors_json    TEXT NOT NULL DEFAULT '[]',        -- 受影响的 A 股板块名称列表，按 JSON 数组保存
+                    impact_reason   TEXT NOT NULL DEFAULT '',          -- 模型对事件影响及传导逻辑的说明
+                    is_pushed       INTEGER NOT NULL DEFAULT 0,         -- 0 未推送，1 已成功推送至飞书
+                    pushed_at       TEXT NOT NULL DEFAULT '',          -- 飞书推送成功时间，未推送时留空
+                    created_at      TEXT NOT NULL                      -- 本地入库时间，用于近期检索和过期清理
                 );
 
+                -- 按入库时间查找近期快讯和待清理记录。
                 CREATE INDEX IF NOT EXISTS idx_news_flashes_created_at
                     ON news_flashes(created_at);
+                -- 按处理状态查找尚未完成筛选的快讯。
                 CREATE INDEX IF NOT EXISTS idx_news_flashes_status
                     ON news_flashes(filter_status);
+                -- 按推送状态和入库时间筛选记录，清理时保留已推送快讯。
                 CREATE INDEX IF NOT EXISTS idx_news_flashes_pushed
                     ON news_flashes(is_pushed, created_at);
+                -- 按重要等级筛选快讯，并按来源发布时间检索。
                 CREATE INDEX IF NOT EXISTS idx_news_flashes_importance
                     ON news_flashes(importance, published_at);
 
+                -- 个人持仓：每个证券代码只保留一条当前持仓，不记录交易流水。
                 CREATE TABLE IF NOT EXISTS portfolio_holdings (
-                    code         TEXT PRIMARY KEY,
-                    name         TEXT NOT NULL DEFAULT '',
-                    shares       INTEGER NOT NULL DEFAULT 1000,
-                    cost_price   REAL NOT NULL DEFAULT 0.0,
-                    updated_at   TEXT NOT NULL
+                    code         TEXT PRIMARY KEY,               -- 证券代码，按文本保存以保留前导零
+                    name         TEXT NOT NULL DEFAULT '',       -- 股票或 ETF 名称
+                    shares       INTEGER NOT NULL DEFAULT 1000,  -- 持仓数量，股票按股、ETF 按份计
+                    cost_price   REAL NOT NULL DEFAULT 0.0,      -- 单位持仓成本（元），0 表示未填写，不计算盈亏
+                    updated_at   TEXT NOT NULL                   -- 最近一次录入或更新持仓的时间
                 );
                 """
             )
