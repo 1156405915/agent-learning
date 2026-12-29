@@ -35,7 +35,7 @@ flowchart TD
 | :--- | :--- |
 | `core/storage/news_db.py` | `SQLite3 (WAL 模式)` 共享新闻仓储层，封装幂等批量写入、待评队列拉取、LLM 标签回写与按时间/等级检索接口。 |
 | `core/notify/feishu.py` | 新增 `send_card()` 彩色标题交互式 Markdown 卡片推送，同时兼容飞书自建应用与群自定义机器人 Webhook。 |
-| `agents/telegraph_monitor/collector.py` | 并发采集财联社（原生补齐原文链接与红字重点标记）、华尔街见闻（外资大行与全球宏观）、同花顺（国内宏观解读）、富途（隔夜美股/科技巨头映射），单源异常自动隔离。 |
+| `agents/telegraph_monitor/collector.py` | 四源全部原生直连增强（保留 AKShare 自动兜底）：并发采集财联社（`level A/B`）、华尔街见闻（`score>=2`）、同花顺（`color=2/import>=2` + 完整长摘要）、富途（`level>=1`），100% 携带官方原文链接与编辑标红重点标记。 |
 | `agents/telegraph_monitor/filter.py` | 零 Token 本地黑/白名单初筛与字符二元组（2-gram）跨平台近似重复检测。 |
 | `agents/telegraph_monitor/prompts.py` | 首席事件驱动投研总监 Batch JSON 提示词与容错解析器。 |
 | `agents/telegraph_monitor/agent.py` | 串联四步流水线，完整支持 `--collect-only`、`--dry-run` 与夜间静默窗口。 |

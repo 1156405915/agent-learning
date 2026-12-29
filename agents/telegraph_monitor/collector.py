@@ -230,61 +230,141 @@ def _fetch_wscn_global() -> list[FlashNewsItem]:
 
 
 def _fetch_ths_global() -> list[FlashNewsItem]:
-    """拉取同花顺 7×24 全球财经直播快讯（带原文链接，宏观与行业解读全面）。"""
+    """
+    拉取同花顺 7×24 全球财经直播快讯。
+    优先直连同花顺官方接口以提取被 AKShare 丢弃的官方标红重点标记（color='2' 或 import>=2），
+    并在 short 与 digest 字段中择优保留更完整的长正文；异常时自动回退 AKShare。
+    """
+    url = "https://news.10jqka.com.cn/tapp/news/push/stock"
+    params = {"page": "1", "tag": "", "track": "website"}
+    try:
+        resp = requests.get(url, params=params, headers=_HTTP_HEADERS, timeout=8)
+        resp.raise_for_status()
+        raw_list = (resp.json().get("data") or {}).get("list") or []
+        if raw_list:
+            items: list[FlashNewsItem] = []
+            for entry in raw_list:
+                short_txt = str(entry.get("short") or "").strip()
+                digest_txt = str(entry.get("digest") or "").strip()
+                # 同花顺长公告在 short 字段中往往比 digest 保留了更完整的财务与业务细节
+                content = short_txt if len(short_txt) >= len(digest_txt) else digest_txt
+                if not content:
+                    continue
+                title = _extract_title(str(entry.get("title") or ""), content)
+                link = str(entry.get("url") or entry.get("shareUrl") or entry.get("appUrl") or "").strip()
+                pub_at = _unix_to_cn_str(entry.get("rtime") or entry.get("ctime"))
+                # 同花顺编辑后台将重要标红快讯标记为 color='2' / import='3'（普通快讯为 color='1', import='0'）
+                is_vip = str(entry.get("color") or "1") == "2" or int(entry.get("import") or 0) >= 2
+                items.append(
+                    FlashNewsItem(
+                        source="ths",
+                        source_name="同花顺快讯",
+                        title=title,
+                        content=content,
+                        url=link,
+                        published_at=pub_at,
+                        is_vip=is_vip,
+                    )
+                )
+            return items
+    except Exception as exc:
+        logger.warning("同花顺原生字段增强请求异常，自动回退 AKShare 标准接口: %s", exc)
+
     df = ak.stock_news_global_ths()
-    items: list[FlashNewsItem] = []
+    fallback_items: list[FlashNewsItem] = []
     if df is None or df.empty:
-        return items
+        return fallback_items
 
     for _, row in df.iterrows():
         content = str(row.get("内容") or "").strip()
         if not content or content.lower() == "nan":
             continue
         title = _extract_title(str(row.get("标题") or ""), content)
-        url = str(row.get("链接") or "").strip()
-        if url.lower() == "nan":
-            url = ""
+        link = str(row.get("链接") or "").strip()
+        if link.lower() == "nan":
+            link = ""
         pub_at = _normalize_datetime(row.get("发布时间"))
-        items.append(
+        fallback_items.append(
             FlashNewsItem(
                 source="ths",
                 source_name="同花顺快讯",
                 title=title,
                 content=content,
-                url=url,
+                url=link,
                 published_at=pub_at,
+                is_vip=False,
             )
         )
-    return items
+    return fallback_items
 
 
 def _fetch_futu_global() -> list[FlashNewsItem]:
-    """拉取富途牛牛 7×24 全球快讯（覆盖隔夜美股科技巨头、美联储与港股映射）。"""
+    """
+    拉取富途牛牛 7×24 全球快讯（覆盖隔夜美股科技巨头、美联储与港股映射）。
+    优先直连富途官方快讯接口以提取被 AKShare 丢弃的官方重点快讯标记（level >= 1），异常时自动回退 AKShare。
+    """
+    url = "https://news.futunn.com/news-site-api/main/get-flash-list"
+    params = {"pageSize": "50"}
+    try:
+        resp = requests.get(url, params=params, headers=_HTTP_HEADERS, timeout=8)
+        resp.raise_for_status()
+        news_list = ((resp.json().get("data") or {}).get("data") or {}).get("news") or []
+        if news_list:
+            items: list[FlashNewsItem] = []
+            for entry in news_list:
+                content = str(entry.get("content") or "").strip()
+                if not content:
+                    continue
+                content = _HTML_TAG_RE.sub("", content).strip()
+                title = _extract_title(str(entry.get("title") or ""), content)
+                item_id = entry.get("id")
+                link = str(entry.get("detailUrl") or "").strip()
+                if not link and item_id:
+                    link = f"https://news.futunn.com/flash/{item_id}"
+                pub_at = _unix_to_cn_str(entry.get("time"))
+                # 富途官方将重磅宏观/政策/美股焦点快讯标记为 level >= 1（普通快讯为 0）
+                is_vip = int(entry.get("level") or 0) >= 1
+                items.append(
+                    FlashNewsItem(
+                        source="futu",
+                        source_name="富途全球快讯",
+                        title=title,
+                        content=content,
+                        url=link,
+                        published_at=pub_at,
+                        is_vip=is_vip,
+                    )
+                )
+            return items
+    except Exception as exc:
+        logger.warning("富途原生字段增强请求异常，自动回退 AKShare 标准接口: %s", exc)
+
     df = ak.stock_news_global_futu()
-    items: list[FlashNewsItem] = []
+    fallback_items: list[FlashNewsItem] = []
     if df is None or df.empty:
-        return items
+        return fallback_items
 
     for _, row in df.iterrows():
         content = str(row.get("内容") or "").strip()
         if not content or content.lower() == "nan":
             continue
         title = _extract_title(str(row.get("标题") or ""), content)
-        url = str(row.get("链接") or "").strip()
-        if url.lower() == "nan":
-            url = ""
+        link = str(row.get("链接") or "").strip()
+        if link.lower() == "nan":
+            link = ""
         pub_at = _normalize_datetime(row.get("发布时间"))
-        items.append(
+        fallback_items.append(
             FlashNewsItem(
                 source="futu",
                 source_name="富途全球快讯",
                 title=title,
                 content=content,
-                url=url,
+                url=link,
                 published_at=pub_at,
+                is_vip=False,
             )
         )
-    return items
+    return fallback_items
 
 
 def collect_all_telegraphs() -> list[FlashNewsItem]:
