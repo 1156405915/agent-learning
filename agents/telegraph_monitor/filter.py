@@ -12,7 +12,7 @@ import re
 
 # 去除报头、日期和标点符号，提取纯语义文本用于计算跨平台相似度
 _STRIP_HEADER_RE = re.compile(
-    r"【[^】]{1,50}】|(?:财联社|同花顺|富途资讯|新浪财经)\d{0,2}月?\d{0,2}日?(?:电|讯)"
+    r"【[^】]{1,50}】|(?:财联社|同花顺|富途资讯|新浪财经|华尔街见闻)\d{0,2}月?\d{0,2}日?(?:电|讯)"
 )
 _PUNCT_SPACE_RE = re.compile(r"[^\u4e00-\u9fa5a-zA-Z0-9]+")
 
@@ -111,9 +111,10 @@ def is_near_duplicate(candidate_text: str, reference_texts: list[str], threshold
     return False
 
 
-def evaluate_local_rule_filter(title: str, content: str) -> tuple[bool, str]:
+def evaluate_local_rule_filter(title: str, content: str, *, is_vip: bool = False) -> tuple[bool, str]:
     """
     对单条快讯执行零成本本地规则初筛。
+    若该条电报已被财联社编辑标红(level A/B)或华尔街见闻标红(score>=2)，只要不属于盘中涨跌异动噪音，即直接保送大模型终审。
     返回:
       (是否放行送审大模型, 放行或拦截原因说明)
     """
@@ -127,6 +128,10 @@ def evaluate_local_rule_filter(title: str, content: str) -> tuple[bool, str]:
     for noise_kw in NOISE_PATTERNS:
         if noise_kw in full_text:
             return False, f"命中盘口流水账过滤词:{noise_kw}"
+
+    # 源平台编辑官方标红的重点快讯无条件放行，杜绝新概念词未入词库导致漏报
+    if is_vip:
+        return True, "官方编辑标红重点快讯直通"
 
     # 过短的一句话碎片资讯且不含核心政策词，通常无独立推演价值
     if len(content.strip()) < 22:
@@ -162,8 +167,9 @@ def filter_batch_for_llm(
     for row in new_rows:
         item_id = int(row["id"])
         combined_txt = f"{row['title']} {row['content']}"
+        is_vip_flag = bool(row.get("is_vip"))
 
-        ok, reason = evaluate_local_rule_filter(row["title"], row["content"])
+        ok, reason = evaluate_local_rule_filter(row["title"], row["content"], is_vip=is_vip_flag)
         if not ok:
             skipped.append((item_id, reason))
             continue

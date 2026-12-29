@@ -19,7 +19,7 @@ import sqlite3
 from typing import Iterator
 
 # 匹配常见快讯前缀（如“财联社12月24日电，”、“【标题】”）以便生成更稳定的内容去重指纹
-_PREFIX_CLEAN_RE = re.compile(r"^(?:【[^】]{1,60}】\s*)?(?:财联社|同花顺|新浪财经|富途资讯)?\d{0,2}月?\d{0,2}日?(?:电|讯)[，,：:\s]*")
+_PREFIX_CLEAN_RE = re.compile(r"^(?:【[^】]{1,60}】\s*)?(?:财联社|同花顺|新浪财经|富途资讯|华尔街见闻)?\d{0,2}月?\d{0,2}日?(?:电|讯)[，,：:\s]*")
 _NON_WORD_RE = re.compile(r"\s+")
 
 
@@ -27,12 +27,13 @@ _NON_WORD_RE = re.compile(r"\s+")
 class FlashNewsItem:
     """标准化后的单条 7×24 财经快讯传输对象。"""
 
-    source: str          # 源短标识：cls / ths / futu
-    source_name: str     # 源中文名：财联社电报 / 同花顺快讯 / 富途全球快讯
+    source: str          # 源短标识：cls / wscn / ths / futu
+    source_name: str     # 源中文名：财联社电报 / 华尔街见闻 / 同花顺快讯 / 富途全球快讯
     title: str           # 快讯标题（无标题源自动提取首句）
     content: str         # 快讯完整正文
-    url: str             # 原文链接（可为空字符串）
+    url: str             # 原文链接（全源补齐可点击详情页 URL）
     published_at: str    # 发布时间（YYYY-MM-DD HH:MM:SS）
+    is_vip: bool = False # 是否为源平台官方标红重点快讯（如财联社 A/B 级、华尔街见闻 score>=2）
 
 
 def build_dedup_hash(source: str, title: str, content: str) -> str:
@@ -100,6 +101,7 @@ class NewsRepository:
                     impact_reason   TEXT NOT NULL DEFAULT '',          -- 模型对事件影响及传导逻辑的说明
                     is_pushed       INTEGER NOT NULL DEFAULT 0,         -- 0 未推送，1 已成功推送至飞书
                     pushed_at       TEXT NOT NULL DEFAULT '',          -- 飞书推送成功时间，未推送时留空
+                    is_vip          INTEGER NOT NULL DEFAULT 0,         -- 0 普通快讯，1 源平台官方标红加粗重点快讯
                     created_at      TEXT NOT NULL                      -- 本地入库时间，用于近期检索和过期清理
                 );
 
@@ -126,6 +128,11 @@ class NewsRepository:
                 );
                 """
             )
+            # 兼容升级已有旧版 news.db：若缺少 is_vip 字段则自动无损补齐列
+            try:
+                conn.execute("ALTER TABLE news_flashes ADD COLUMN is_vip INTEGER NOT NULL DEFAULT 0;")
+            except sqlite3.OperationalError:
+                pass
 
     def insert_new_flashes(self, items: list[FlashNewsItem]) -> list[dict]:
         """
@@ -145,8 +152,8 @@ class NewsRepository:
                     """
                     INSERT OR IGNORE INTO news_flashes (
                         dedup_hash, source, source_name, title, content,
-                        url, published_at, filter_status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?)
+                        url, published_at, filter_status, is_vip, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?)
                     """,
                     (
                         d_hash,
@@ -156,6 +163,7 @@ class NewsRepository:
                         item.content.strip(),
                         item.url.strip(),
                         item.published_at,
+                        1 if item.is_vip else 0,
                         now_str,
                     ),
                 )
@@ -170,6 +178,7 @@ class NewsRepository:
                         "content": item.content.strip(),
                         "url": item.url.strip(),
                         "published_at": item.published_at,
+                        "is_vip": 1 if item.is_vip else 0,
                     })
 
         return newly_inserted
@@ -181,7 +190,7 @@ class NewsRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, dedup_hash, source, source_name, title, content, url, published_at
+                SELECT id, dedup_hash, source, source_name, title, content, url, published_at, is_vip
                 FROM news_flashes
                 WHERE filter_status = 'NEW'
                 ORDER BY published_at DESC, id DESC

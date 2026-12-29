@@ -45,6 +45,10 @@ def is_in_quiet_window(now_dt: datetime, quiet_start: str, quiet_end: str) -> bo
     return quiet_start <= cur_hm < quiet_end
 
 
+# 飞书交互卡片内直接展示的电报原文最大字数（98% 的财经电报在 900 字以内，设 1200 字可确保绝大部分电报完整展示不截断）
+MAX_CARD_CONTENT_CHARS = 1200
+
+
 def build_feishu_card_content(row: dict, eval_info: dict) -> tuple[str, str, str]:
     """
     构建 S/A 级重磅电报的飞书彩色卡片标题、头部模板色与 Markdown 正文。
@@ -65,9 +69,9 @@ def build_feishu_card_content(row: dict, eval_info: dict) -> tuple[str, str, str
     sector_tags = " 、 ".join(f"**`{s}`**" for s in sectors) if sectors else "全市场宏观 / 综合"
     reason = eval_info.get("impact_reason") or "请关注事件后续政策与盘面资金反馈。"
 
-    snippet = row["content"].strip()
-    if len(snippet) > 220:
-        snippet = snippet[:220] + "..."
+    full_text = row["content"].strip()
+    is_truncated = len(full_text) > MAX_CARD_CONTENT_CHARS
+    snippet = (full_text[:MAX_CARD_CONTENT_CHARS] + "…（长文已节选，请点下方链接读全文）") if is_truncated else full_text
 
     lines = [
         f"**📡 信息来源**：{row['source_name']} ｜ `{row['published_at']}`",
@@ -75,10 +79,10 @@ def build_feishu_card_content(row: dict, eval_info: dict) -> tuple[str, str, str
         f"**🎯 映射板块**：{sector_tags}",
         f"**💡 传导逻辑**：{reason}",
         "---",
-        f"**📰 电报原文**：{snippet}",
+        f"**📰 电报全文**：\n{snippet}",
     ]
     if row.get("url"):
-        lines.append(f"[🔗 点击查看原文链接]({row['url']})")
+        lines.append(f"\n[🔗 点击打开 {row['source_name']} 官方原文]({row['url']})")
 
     return card_title, header_template, "\n".join(lines)
 
@@ -111,7 +115,7 @@ def run(
             clean_res["deleted_normal"],
         )
 
-    logger.info("[1/4] 开始并发采集 7×24 全球快讯 (财联社 / 同花顺 / 富途)...")
+    logger.info("[1/4] 开始并发采集 7×24 全球快讯 (财联社 / 华尔街见闻 / 同花顺 / 富途)...")
     fetched_items = collect_all_telegraphs()
     inserted_rows = repo.insert_new_flashes(fetched_items)
     # 同时捞取此前仅入库但尚未完成评级（filter_status='NEW'）的遗留记录，防止 --collect-only 后漏评
