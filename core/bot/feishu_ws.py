@@ -21,6 +21,7 @@ import re
 import threading
 
 from core.config import Settings, get_logger
+from core.embedding import EmbeddingClient
 from core.llm import LLMClient
 from core.notify.feishu import FeishuNotifier
 from core.storage.news_db import NewsRepository
@@ -38,7 +39,7 @@ _SEARCH_CMD_RE = re.compile(r"^(?:搜|搜索|研报)\s+(.+)$")
 
 _QA_SYSTEM_PROMPT = """你是一位专业的 A 股私人量化与事件驱动投研助理，正在飞书上回复主人的提问。
 回答要求：
-1. 严格结合下方经本地 FTS5 全文搜索引擎召回的【匹配的深度研报/追风交易台长文】与【匹配的7×24历史/最新快讯】作答，有硬核数字（如增速、目标价、供需测算）务必引用，不瞎编未发生的新闻；
+1. 严格结合下方经本地 AI 语义向量检索引擎（BAAI/bge-m3）召回的【匹配的深度研报/追风交易台长文核心切片】与【匹配的7×24历史/最新快讯】作答，有硬核数字（如增速、目标价、供需测算）务必引用，不瞎编未发生的新闻；
 2. 采用“交易台”干练叙事风格：先给核心结论与边际变化，再列数据论据，最后点明受益/受损的 A 股细分方向与风险点；
 3. 语言紧凑清晰，控制在 450 字以内，方便手机端阅读。"""
 
@@ -56,11 +57,12 @@ def build_help_card_markdown() -> str:
         "• 移除已清仓股票：`清仓 301536`\n\n"
         "**3️⃣ 全 A 股无死角盈利小市值选股**\n"
         "• 扫全市场最小 Top 6：`选股` *(或 `选股 10`)*\n\n"
-        "**4️⃣ FTS5 双库全文秒搜（深度研报 + 历史电报，0 Token）**\n"
-        "• 搜行业研报/长文/快讯：`搜 小金属` 或 `研报 AI制药` 或 `搜 追风交易台`\n\n"
+        "**4️⃣ AI 语义向量双库秒搜（深度研报 + 历史电报）**\n"
+        "• 按语义或代码直搜：`搜 消费复苏` 或 `研报 大家不敢花钱利好谁` 或 `搜 追风交易台`\n"
+        "• 查看本地知识库与向量索引进度：`知识库`\n\n"
         "**5️⃣ 7×24 快讯查阅 & AI 投研自由问答**\n"
         "• 查近期电报：`快讯` 或 `刷新快讯`\n"
-        "• 直接提问（自动 FTS5 检索深度研报+电报库）：`小金属和创新药明年怎么看？`"
+        "• 直接提问（自动 `bge-m3` 语义向量召回研报切片+电报）：`版块 消费呢` / `小金属和创新药明年怎么看？`"
     )
 
 
@@ -253,33 +255,78 @@ def _handle_flash_digest(cfg: Settings, repo: NewsRepository, force_refresh: boo
     )
 
 
-def _handle_fts_search(keyword: str, repo: NewsRepository) -> tuple[str, str, str]:
+def _handle_knowledge_status(cfg: Settings, repo: NewsRepository) -> tuple[str, str, str]:
+    """查看本地 SQLite 深度长文库、快讯库及 AI 语义向量索引的实时统计状态。"""
+    depth_stats = repo.get_depth_summary()
+    flash_stats = repo.get_db_summary()
+    vec_stats = repo.get_vector_summary(cfg.embedding_model)
+    emb_ready = EmbeddingClient(cfg).is_configured()
+
+    status_badge = f"🟢 已启用 (`{cfg.embedding_model}`)" if emb_ready else "🟡 未配置 `EMBEDDING_API_KEY`（当前降级使用 FTS5）"
+    lines = [
+        f"• **AI 语义向量引擎**：{status_badge}",
+        f"• **深度研报 / 长文库**：累计 **`{depth_stats['total']} 篇`**（含 👑追风交易台/外资研报 `{depth_stats['trading_desk']} 篇`）",
+        f"• **长文向量覆盖度**：已向量化 **`{vec_stats['depth_embedded']} / {vec_stats['depth_total']} 篇`**（共 `{vec_stats['depth_chunks']}` 条语义段落切片）",
+        f"• **7×24 财经电报库**：累计 **`{flash_stats['total']} 条`**（已推送重磅 `{flash_stats['pushed']} 条`）",
+        f"• **高优电报向量覆盖**：已向量化 **`{vec_stats['flash_embedded']} / {vec_stats['flash_eligible']} 条`**",
+    ]
+    if emb_ready and (
+        vec_stats["depth_embedded"] < vec_stats["depth_total"]
+        or vec_stats["flash_embedded"] < vec_stats["flash_eligible"]
+    ):
+        lines.append(
+            "\n💡 *提示：尚有历史存量文章待生成向量，可在服务器执行 `docker exec -d agents-runner python scripts/backfill_embeddings.py` 一键补齐。*"
+        )
+    return "🧬 本地投研知识库 & AI 向量索引状态", "indigo", "\n".join(lines)
+
+
+def _handle_fts_search(keyword: str, cfg: Settings, repo: NewsRepository) -> tuple[str, str, str]:
     """
-    零 Token 调用本地 SQLite FTS5 双表索引，毫秒级检索匹配的深度长文/券商研报与历史电报快讯。
+    调用 AI 语义向量（BAAI/bge-m3）+ FTS5 代码精确混合检索（Hybrid RRF），秒搜最契合语义的深度长文切片与历史电报。
     """
-    depth_hits = repo.search_depth_articles_fts(keyword, limit=5)
-    flash_hits = repo.search_flashes_fts(keyword, limit=6)
+    embed_client = EmbeddingClient(cfg)
+    try:
+        hybrid = repo.search_knowledge_hybrid(
+            keyword,
+            embed_client,
+            depth_limit=5,
+            flash_limit=6,
+        )
+    except Exception as exc:
+        logger.warning("语义向量检索异常，自动降级至本地 FTS5 检索: %s", exc)
+        hybrid = {
+            "mode": "fts5_fallback",
+            "model": "",
+            "depths": repo.search_depth_articles_fts(keyword, limit=5),
+            "flashes": repo.search_flashes_fts(keyword, limit=6),
+        }
+
+    depth_hits = hybrid["depths"]
+    flash_hits = hybrid["flashes"]
+    engine_label = f"AI 向量混合检索 ({hybrid['model']})" if hybrid["mode"] == "vector_hybrid" else "FTS5 字面检索"
 
     if not depth_hits and not flash_hits:
         return (
-            f"🔍 全文检索：{keyword}（暂无命中）",
+            f"🔍 知识库检索：{keyword}（暂无高相关命中）",
             "blue",
-            f"本地 `FTS5` 知识库中暂未找到与 **`{keyword}`** 相关的深度研报或电报快讯。",
+            f"本地知识库（`{engine_label}`）中暂未找到与 **`{keyword}`** 高度相关的深度研报或电报快讯。",
         )
 
     sections: list[str] = []
     if depth_hits:
-        d_lines = [f"📚 **命中深度研报 / 长文（Top {len(depth_hits)}）**："]
+        d_lines = [f"📚 **命中深度研报 / 长文（Top {len(depth_hits)} ｜ {engine_label}）**："]
         for i, d in enumerate(depth_hits, 1):
             desk_tag = "👑`追风/外资` " if d["is_trading_desk"] else ""
+            sim_tag = f" ｜ 相似度 `{d['sim_score']:.2f}`" if "sim_score" in d else ""
             links = f"[网页原文]({d['url']})"
             if d.get("pdf_url"):
                 links += f" · [📄PDF研报]({d['pdf_url']})"
-            excerpt = d["content"].replace("\n", " ")[:110] + "..."
+            raw_snippet = d.get("matched_chunk") or d["content"]
+            excerpt = raw_snippet.replace("\n", " ")[:125] + "..."
             d_lines.append(
                 f"**{i}. {desk_tag}{d['title']}**\n"
-                f"• `{d['published_at'][:16]}` ｜ {d['source_name']}（{d['author_or_org']}，{d['char_count']}字）｜ {links}\n"
-                f"• *摘要：{excerpt}*"
+                f"• `{d['published_at'][:16]}` ｜ {d['source_name']}（{d['author_or_org']}，{d['char_count']}字）{sim_tag} ｜ {links}\n"
+                f"• *命中片段：{excerpt}*"
             )
         sections.append("\n".join(d_lines))
 
@@ -287,42 +334,70 @@ def _handle_fts_search(keyword: str, repo: NewsRepository) -> tuple[str, str, st
         f_lines = [f"⚡ **命中 7×24 历史电报（Top {len(flash_hits)}）**："]
         for f in flash_hits:
             lvl = f" `[{f['importance']}级]`" if f.get("importance") in ("S", "A", "B") else ""
+            sim_tag = f" `(sim={f['sim_score']:.2f})`" if "sim_score" in f else ""
             url_part = f" [原文]({f['url']})" if f.get("url") else ""
-            f_lines.append(f"• `{f['published_at'][5:16]}`{lvl} **{f['title']}** ({f['source_name']}){url_part}")
+            f_lines.append(
+                f"• `{f['published_at'][5:16]}`{lvl} **{f['title']}** ({f['source_name']}){sim_tag}{url_part}"
+            )
         sections.append("\n".join(f_lines))
 
-    return f"🔍 FTS5 全文秒搜：{keyword}", "indigo", "\n\n---\n\n".join(sections)
+    return f"🧬 智能语义检索：{keyword}", "indigo", "\n\n---\n\n".join(sections)
 
 
 def _handle_free_qa(question: str, cfg: Settings, repo: NewsRepository) -> tuple[str, str, str]:
     """
-    结合本地 SQLite FTS5 双库（深度长文研报库 + 7×24 历史电报库）BM25 精准召回与最新实时快讯兜底，
-    调用 DeepSeek 回答用户的自然语言投研提问。
+    通过 AI 语义向量模型（BAAI/bge-m3）+ FTS5 混合检索（Hybrid RAG）从本地深度研报库与 7×24 电报库精准召回核心证据切片，
+    交由 DeepSeek 回答用户的任意口语化或专业投研提问。
     """
     if not cfg.llm_api_key or cfg.llm_api_key.startswith("sk-在这里"):
         return (
             "💡 尚未配置大模型密钥",
             "blue",
             "自由问答需要在 `.env` 中配置有效的 `LLM_API_KEY`（如 DeepSeek 密钥）。\n\n"
-            "不过**无需大模型密钥**的量化与全文检索指令现在已可直接使用：\n"
-            "• 发 **`搜 小金属`** 秒搜本地深度研报与历史电报\n"
+            "不过**无需生成大模型密钥**的量化与检索指令现在已可直接使用：\n"
+            "• 发 **`搜 消费复苏`** 秒搜本地深度研报与历史电报\n"
             "• 发 **`301536`** 查实时做 T 高低点\n"
             "• 发 **`持仓 301536 1000 90.5`** 管理持仓\n"
             "• 发 **`选股`** 跑全 A 股 3,950 只盈利小市值选股",
         )
 
-    # 1. 通过 FTS5 BM25 从本地全量深度研报/长文库召回最相关的 3 篇硬核长文
-    matched_depths = repo.search_depth_articles_fts(question, limit=3)
-    # 2. 通过 FTS5 BM25 从本地历史电报库召回最相关的 10 条历史快讯
-    matched_flashes = repo.search_flashes_fts(question, limit=10)
-    # 3. 补充最新 6 条全局快讯兜底（应对“今天市场整体怎么了”这类无特定实体词的宽泛提问）
+    embed_client = EmbeddingClient(cfg)
+    try:
+        hybrid = repo.search_knowledge_hybrid(
+            question,
+            embed_client,
+            depth_limit=3,
+            flash_limit=10,
+        )
+    except Exception as exc:
+        logger.warning("自由问答向量检索异常，平滑降级至 FTS5 召回: %s", exc)
+        hybrid = {
+            "mode": "fts5_fallback",
+            "model": "",
+            "depths": repo.search_depth_articles_fts(question, limit=3),
+            "flashes": repo.search_flashes_fts(question, limit=10),
+        }
+
+    matched_depths = hybrid["depths"]
+    matched_flashes = hybrid["flashes"]
+    # 补充最新 6 条全局快讯兜底（应对“今天市场整体怎么了”这类无特定方向提问）
     recent_global = repo.get_recent_news_context(limit=6)
 
-    depth_ctx_lines = [
-        f"【深度资料 {idx}】《{d['title']}》({d['source_name']}/{d['author_or_org']}, {d['published_at'][:16]})\n"
-        f"核心正文节选：{d['content'][:950]}"
-        for idx, d in enumerate(matched_depths, 1)
-    ]
+    depth_ctx_lines: list[str] = []
+    for idx, d in enumerate(matched_depths, 1):
+        # 优先注入向量检索精确定位到的高相似正文切片（matched_chunk），避免长研报中后段核心数据被截断丢失
+        hit_chunk = (d.get("matched_chunk") or "").strip()
+        opening = d["content"][:380].strip()
+        if hit_chunk and hit_chunk[:80] != opening[:80]:
+            evidence_text = f"【开篇导读】{opening}...\n【高相似命中段落】{hit_chunk[:850]}"
+        else:
+            evidence_text = (hit_chunk or d["content"])[:950]
+        sim_note = f", 语义相似度={d['sim_score']:.2f}" if "sim_score" in d else ""
+        depth_ctx_lines.append(
+            f"【深度资料 {idx}】《{d['title']}》({d['source_name']}/{d['author_or_org']}, {d['published_at'][:16]}{sim_note})\n"
+            f"{evidence_text}"
+        )
+
     seen_flash_titles: set[str] = set()
     flash_ctx_lines: list[str] = []
     for r in matched_flashes + recent_global:
@@ -334,11 +409,11 @@ def _handle_free_qa(question: str, cfg: Settings, repo: NewsRepository) -> tuple
         if len(flash_ctx_lines) >= 14:
             break
 
-    depth_block = "\n\n".join(depth_ctx_lines) if depth_ctx_lines else "（未检索到直接匹配的深度长文/研报）"
+    depth_block = "\n\n".join(depth_ctx_lines) if depth_ctx_lines else "（未检索到高相似度的深度长文/研报）"
     news_block = "\n".join(flash_ctx_lines) if flash_ctx_lines else "（本地快讯库暂无相关记录）"
     user_prompt = (
-        f"=== 一、本地 FTS5 召回的深度研报与长文（共 {len(matched_depths)} 篇） ===\n{depth_block}\n\n"
-        f"=== 二、本地 FTS5 召回与最新实时财经电报（共 {len(flash_ctx_lines)} 条） ===\n{news_block}\n\n"
+        f"=== 一、本地知识库召回的深度研报与长文（共 {len(matched_depths)} 篇） ===\n{depth_block}\n\n"
+        f"=== 二、本地知识库召回与最新实时财经电报（共 {len(flash_ctx_lines)} 条） ===\n{news_block}\n\n"
         f"=== 三、用户提问 ===\n{question}"
     )
 
@@ -348,7 +423,16 @@ def _handle_free_qa(question: str, cfg: Settings, repo: NewsRepository) -> tuple
         user_prompt=user_prompt,
         temperature=0.35,
     )
-    footer = f"\n\n---\n*🔎 本次回答已由本地 FTS5 检索引擎关联 `{len(matched_depths)}` 篇深度研报/长文 + `{len(matched_flashes)}` 条相关电报*"
+    if hybrid["mode"] == "vector_hybrid":
+        footer = (
+            f"\n\n---\n*🧬 本次回答已由 AI 语义向量引擎 (`{hybrid['model']}`) 混合检索关联 "
+            f"`{len(matched_depths)}` 篇深度研报/长文 + `{len(matched_flashes)}` 条相关电报*"
+        )
+    else:
+        footer = (
+            f"\n\n---\n*🔎 当前未启用向量密钥（已降级本地 FTS5 检索）关联 "
+            f"`{len(matched_depths)}` 篇深度研报/长文 + `{len(matched_flashes)}` 条相关电报*"
+        )
     return "🧠 AI 投研助理回复", "wathet", answer + footer
 
 
@@ -429,11 +513,17 @@ def process_feishu_command(raw_text: str, chat_id: str, cfg: Settings) -> None:
         notifier.send_card(title, body, header_template=tpl, receive_id=chat_id, receive_id_type="chat_id")
         return
 
-    # 5.5 FTS5 双库全文秒搜：搜 小金属 / 研报 AI制药
+    # 5.2 查看知识库与向量索引进度：知识库 / 向量 / 向量状态
+    if text in ("知识库", "向量", "向量状态", "索引状态"):
+        title, tpl, body = _handle_knowledge_status(cfg, repo)
+        notifier.send_card(title, body, header_template=tpl, receive_id=chat_id, receive_id_type="chat_id")
+        return
+
+    # 5.5 AI 语义向量 + FTS5 双库混合秒搜：搜 消费复苏 / 研报 AI制药
     m_search = _SEARCH_CMD_RE.match(text)
     if m_search:
         kw = m_search.group(1).strip()
-        title, tpl, body = _handle_fts_search(kw, repo)
+        title, tpl, body = _handle_fts_search(kw, cfg, repo)
         notifier.send_card(title, body, header_template=tpl, receive_id=chat_id, receive_id_type="chat_id")
         return
 

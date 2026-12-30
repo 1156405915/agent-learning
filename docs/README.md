@@ -1,55 +1,84 @@
-# Agent Learning 实战与架构知识库
+# Agent Learning 个人投研 Agent 与量化实战知识库
 
-本项目用于沉淀个人在 **AI Agent 设计、工程化代码落地与容器化运维** 过程中的实战项目与复盘笔记。
+本项目沉淀了一套专为 **`4G 内存 + 40G 硬盘` 轻量云服务器** 打造的 **「7×24 财经情报采集 + AI 语义向量混合检索（Hybrid RAG）+ 飞书双向指令中心 + A 股量化实战工具箱」** 一体化生产系统。
 
-核心工作流遵循 **「低代码快速验证（Dify） ➔ Python 模块化重构 ➔ Docker 单容器多任务托管 ➔ Docsify 架构文档沉淀」** 的闭环演进路线。
+演进路线遵循：**「低代码原型验证（停掉重内存 Dify/RSSHub） ➔ Python 纯原生高内聚重构 ➔ SQLite WAL + `BAAI/bge-m3` 向量混合知识库 ➔ Docker 单容器多任务常驻托管」**。
 
 ---
 
-## 模块地图
+## 全景模块地图
 
-| 分类 | 内容 | 核心收获 |
+| 分类 | 文档入口 | 核心能力与技术亮点 |
 |---|---|---|
-| **架构底座** | [多 Agent 容器化底座架构](architecture.md) | 单容器 `agents-runner` 设计、`core/` 公共能力复用、`APScheduler` 声明式调度、3 步接入新 Agent |
-| **Agent 01** | [每日新闻简报 Agent](agents/01-daily-news.md) | RSSHub 并发采集、HTML 清洗与时区归一化、三栏去重、防幻觉编辑提示词、采集覆盖率自检、飞书推送 |
-| **基础设施** | [RSSHub & SearXNG 内网隔离实战](infra/rsshub-searxng.md) | 国内云主机搜索引擎诊断、Docker 自定义网络 DNS 机制、Dify `ssrf_proxy` 404 排障与服务网络解耦 |
+| **架构总览** | [v2.0 单容器投研与 Hybrid RAG 架构](architecture.md) | 单容器双线程共生（`APScheduler` + `Feishu WS`）、`SQLite float16` 向量存储、`NumPy` 流式余弦检索 + `FTS5` 加权 RRF 融合、40G 磁盘分级 TTL 防爆 |
+| **Agent 01** | [每日新闻简报 Agent](agents/01-daily-news.md) | 早期 RSSHub 多源并发采集、三栏去重与防幻觉简报生成（可按需启停） |
+| **Agent 02** | [7×24 快讯入库与突发重磅推送](agents/02-telegraph-monitor.md) | 财联社/华尔街见闻/同花顺/富途 **四源原生直连**（100% 原文链接 + `is_vip` 官方标红）、三级省 Token 漏斗、DeepSeek 板块推演、高优电报自动向量化、`23:30~07:30` 静默 |
+| **Agent 03** | [飞书长连接双向指令中心](agents/03-feishu-bot.md) | 零公网域名/零穿透 WebSocket 双向交互：支持 `版块 消费呢` 等任意口语化 AI 向量问答、`搜 <语义/代码>`、`知识库`、`301536` 做 T 卡、`持仓` 体检、`选股` |
+| **Agent 04** | [深度长文同步、90天回溯与向量混合检索](agents/04-depth-sync-fts5.md) | 东财券商行业研报（带 PDF）+ 第一财经深度 + 华尔街见闻长文（含👑**《追风交易台》/外资大行研报**永久珍藏）、90 天礼貌限速断点回溯、段落切片 + `BAAI/bge-m3` 混合检索 |
+| **量化工具箱** | [A 股量化回测与实盘辅助引擎](quant/01-quant-toolkit.md) | 策略⑥全 A 股 ~3,950 只年报+季报双重排雷小市值选股（5 年回测 `+341.99%`）、日内 `CDP+ATR+VWAP` 做 T 挂单测算与 1 分钟级零未来函数回放、六大策略 PK |
+| **基础设施** | [RSSHub & SearXNG 内网隔离排障笔记](infra/rsshub-searxng.md) | Docker 自定义网络 DNS 机制、Dify `ssrf_proxy` 排障与服务解耦复盘 |
+| **演进规划** | [待办与演进路线 (TODO)](todo.md) | 移动端 H5「历史重磅快讯墙」与飞书卡片双链接联动方案 |
 
 ---
 
-## 本地快速体验
+## 快速开始与常用运维命令
 
-### 1. 环境准备
+### 1. 本地环境初始化
 
 ```bash
-# 创建虚拟环境并安装依赖（可选）
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 # Linux / macOS:      source .venv/bin/activate
 
 pip install -r requirements.txt
 cp .env.example .env
+# 在 .env 中填入 LLM_API_KEY (DeepSeek)、EMBEDDING_API_KEY (硅基流动免费 BAAI/bge-m3) 与飞书应用凭证
 ```
 
-### 2. 常用调试命令
+### 2. 核心调试与回填命令
 
-```bash
-# 查看当前项目中已注册的所有 Agent
+```powershell
+# 查看已注册的全部定时 Agent
 python main.py list
 
-# 仅测试 RSSHub 数据采集与清洗合并（无需配置大模型与飞书密钥）
-python main.py run daily_news --collect-only
+# 手动运行一轮四源 7×24 快讯采集 + 大模型定级 + 自动向量化（试运行不推飞书）
+python main.py run telegraph_monitor --dry-run
 
-# 试运行：调用大模型生成简报并在终端打印，跳过飞书推送
-python main.py run daily_news --dry-run
+# 手动运行一轮三大深度信源（券商研报/一财/见闻追风交易台）增量同步与切片向量化
+python main.py run depth_sync
 
-# 完整运行并推送到飞书群
-python main.py run daily_news
+# 一次性回溯最近 90 天历史深度研报与长文（带礼貌限速防封 IP + 双层断点续传）
+python scripts/backfill_depth_history.py
+
+# 一键将库内历史存量长文与高优快讯批量补齐 BAAI/bge-m3 语义向量
+python scripts/backfill_embeddings.py
+
+# 前台独立调试飞书长连接双向机器人
+python main.py bot
 ```
 
-### 3. 本地预览本文档站
+### 3. 服务器 Docker 常驻与代码热更新
+
+```bash
+# 首次构建并后台常驻运行（同时启动 APScheduler 定时采集 + 飞书长连接指令中心）
+docker compose up -d --build
+
+# 日常更新 Python 业务代码、提示词或 .env / schedules.yaml（挂载目录免重构建，3 秒生效）
+git pull
+docker compose restart
+
+# 后台静默执行历史研报回溯或存量向量补齐
+docker exec -d agents-runner python scripts/backfill_depth_history.py
+docker exec -d agents-runner python scripts/backfill_embeddings.py
+
+# 实时查看容器调度与飞书交互日志
+docker logs --tail 100 -f agents-runner
+```
+
+### 4. 本地预览本 Docsify 架构文档站
 
 ```bash
 python -m http.server 3000 -d docs
 ```
 
-启动后在浏览器访问 `http://127.0.0.1:3000` 即可获得带侧边栏导航、全文检索与架构图渲染的阅读体验。
+浏览器访问 `http://127.0.0.1:3000` 即可查看完整架构图与分模块实战指南。

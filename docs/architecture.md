@@ -1,175 +1,118 @@
-# 多 Agent 容器化底座架构方案
+# 单容器多 Agent 与 Hybrid RAG 投研底座架构（v2.0）
 
-随着个人业务场景增多（如早间新闻简报、晚间科技热榜、竞品动态监控等），如果**每写一个 Agent 就单独建一个 Docker 容器与一套配置**，不仅浪费云服务器内存，而且大模型调用、飞书消息推送等重复代码会散落在各个仓库中难以维护。
+针对个人量化与投研服务器常见的 **`2核 4G 内存 + 40G 硬盘`** 资源约束，若沿用传统的「Dify 全家桶 + RSSHub + Milvus/Qdrant 独立向量库 + 多业务容器」方案，仅空载内存就会吃掉 `3.5GB+`，极易触发宿主机 OOM 死机或磁盘爆满。
 
-为此，本项目采用 **「单容器多 Agent 统一底座（`agents-runner`）」** 架构。
+本项目在 **v2.0 架构** 中彻底解耦了重内存中间件，仅用 **1 个轻量级 Python 容器（`agents-runner`，常驻内存 `< 180MB`）+ 1 个单文件 `SQLite (WAL)` 数据库**，同时承载了 **7×24 实时快讯监控、三源深度研报同步、AI 语义向量混合检索（Hybrid RAG）、飞书长连接双向指令中心与全市场量化选股/做 T 引擎**。
 
 ---
 
-## 一、整体架构图
+## 一、v2.0 全景系统架构图
 
 ```mermaid
 flowchart TB
-  subgraph Host["云服务器 / 本地开发环境"]
-    ENV[".env 密钥配置"]
-    SCHED["schedules.yaml 定时配置"]
+  subgraph Sources["外部公开与官方数据源（原生直连免中间件）"]
+    S_FLASH["7×24 实时电报四源<br/>财联社 / 华尔街见闻 / 同花顺 / 富途"]
+    S_DEPTH["三大深度投研信源<br/>东财券商研报(含PDF) / 第一财经深度 / 见闻长文(含追风交易台)"]
+    S_MKT["A 股行情与财务接口<br/>腾讯实时盘口&分时 / 新浪概念 / 东财年报&季报"]
+  end
 
-    subgraph Runner["Docker 容器: agents-runner (main.py serve)"]
-      APS["APScheduler 常驻调度进程"]
-      REG["agents/registry.py 注册中心"]
-
-      subgraph Agents["agents/ 业务层（热挂载）"]
-        A1["daily_news<br/>每日新闻简报"]
-        A2["tech_hotspot<br/>待扩展 Agent 2"]
-        A3["monitor_agent<br/>待扩展 Agent N"]
-      end
-
-      subgraph Core["core/ 公共基础设施层"]
-        CFG["config.py<br/>配置与统一日志"]
-        LLM["llm.py<br/>OpenAI/DeepSeek 兼容客户端"]
-        FS["notify/feishu.py<br/>飞书应用 & Webhook 推送"]
-      end
+  subgraph Runner["Docker 单容器: agents-runner (python main.py serve)"]
+    subgraph Thread1["主线程: APScheduler 定时调度引擎 (schedules.yaml)"]
+      AG_TEL["telegraph_monitor (*/5 * * * *)<br/>四源采集 -> 规则初筛 -> LLM定级 -> S/A级推送"]
+      AG_DEP["depth_sync (0 * * * *)<br/>URL差集比对 -> 正文清洗 -> 追风交易台标记"]
     end
 
-    subgraph DockerNet["Docker 内部网络 (rsshub_default / docker_default)"]
-      RSS["RSSHub 容器 :1200"]
-      SX["SearXNG 容器 :8080"]
+    subgraph Thread2["守护线程: FeishuBotServer (lark-oapi WebSocket)"]
+      WS["WebSocket 长连接监听<br/>message_id 幂等防重 (<1ms ACK)"]
+      POOL["异步指令工作池 (3 Workers)<br/>做T卡 / 持仓排雷 / 全A选股 / 语义秒搜 / 自由问答"]
+      WS --> POOL
+    end
+
+    subgraph Core["core/ 公共基础设施与 Hybrid RAG 检索引擎"]
+      EMB["core/embedding.py<br/>研报段落切片 + BAAI/bge-m3 向量化 (float16 L2归一化)"]
+      HYB["Hybrid RAG 混合检索 (news_db.py)<br/>NumPy 分块矩阵余弦检索 (主) + FTS5 精确代码 (辅) -> 加权 RRF"]
+      LLM["core/llm.py<br/>DeepSeek Chat / JSON Batch 客户端"]
+      FS["core/notify/feishu.py<br/>飞书彩色交互卡片通知器"]
+    end
+
+    subgraph Quant["quant/ & scripts/ 量化与离线回溯工具"]
+      Q_T0["intraday_t0_helper.py<br/>CDP+ATR+VWAP 做T网格 & 1分钟回放"]
+      Q_SC["strategy6_smallcap_jan_apr.py<br/>全A股 ~3,950只双盈利小市值扫描"]
+      SC_BF["backfill_depth_history.py (90天研报断点回溯)<br/>backfill_embeddings.py (存量向量批量回填)"]
     end
   end
 
-  ENV --> CFG
-  SCHED --> APS
-  APS --> REG
-  REG --> A1 & A2 & A3
-  A1 & A2 & A3 --> CFG & LLM & FS
-  A1 -->|"http://rsshub:1200"| RSS
-  A2 -.->|"http://searxng:8080"| SX
-  LLM -->|"HTTPS"| API["DeepSeek / LLM API"]
-  FS -->|"HTTPS"| FEISHU["飞书开放平台 / 群机器人"]
+  subgraph Storage["宿主机持久化目录 ./data (唯一读写挂载点)"]
+    DB[("SQLite WAL: data/news.db<br/>• news_flashes + news_flash_vectors + _fts<br/>• depth_articles + depth_article_vectors + _fts<br/>• portfolio_holdings (个人持仓)")]
+    QCACHE["data/quant_cache/<br/>财报排雷与概念缓存"]
+  end
+
+  subgraph CloudAI["云端推理与交互终端"]
+    API_EMB["硅基流动 Embedding API<br/>BAAI/bge-m3 (1024维免费)"]
+    API_LLM["DeepSeek API<br/>deepseek-chat"]
+    FEISHU["飞书客户端 (手机 / PC)<br/>实时重磅红橙卡片 & 双向对话"]
+  end
+
+  S_FLASH --> AG_TEL
+  S_DEPTH --> AG_DEP & SC_BF
+  S_MKT --> Q_T0 & Q_SC
+
+  AG_TEL --> LLM & EMB & FS & DB
+  AG_DEP --> EMB & DB
+  SC_BF --> EMB & DB
+
+  FEISHU <-->|"WSS 双向长连接 / HTTPS 卡片"| WS & FS
+  POOL --> Q_T0 & Q_SC & HYB & LLM & FS
+  Q_SC --> QCACHE
+
+  HYB <--> DB
+  HYB --> EMB
+  EMB -->|"HTTPS /v1/embeddings"| API_EMB
+  LLM -->|"HTTPS /v1/chat/completions"| API_LLM
 ```
 
 ---
 
-## 二、核心设计决策（Why）
+## 二、五大核心架构设计决策（Why）
 
-### 1. 为什么用 `APScheduler` 替代容器内 `crond`？
-在轻量 Linux 容器中使用传统系统 `crond` 有三个常见痛点：
-1. **环境变量丢失**：`crond` 子进程默认不继承 Docker `env_file` 注入的环境变量，必须额外写导出脚本；
-2. **时区与日志割裂**：`crond` 输出需重定向到 `/proc/1/fd/1` 才能被 `docker logs` 捕获，异常堆栈也缺乏统一上下文；
-3. **重叠执行风险**：某个任务偶发卡慢时，cron 可能拉起第二个重叠实例。
+### 1. 为什么采用 `SQLite (float16) + NumPy + FTS5` 构建 Hybrid RAG，而不部署 Milvus / Qdrant？
+* **资源账本对比**：独立部署 Milvus 或 Qdrant 至少常驻占用 `1GB ~ 2GB` 内存；而在现有的 `SQLite` 中存储 L2 归一化后的 `1024` 维 `float16` 向量，单条向量仅占 **`2 KB`**——**3 万条研报段落切片 + 高价值电报总计仅占约 `58 MB` 硬盘**，容器常驻额外内存为 **`0 MB`**。
+* **毫秒级流式矩阵检索**：检索时通过 `NumPy` 按 `4096` 行分块流式读取并计算矩阵内积（`mat @ query_vec`），峰值瞬时内存严格封顶在 **`< 25 MB`**，3 万条向量检索耗时 **`< 10 毫秒`**。
+* **为什么必须是「AI 向量为主 + FTS5 为辅」的混合检索（Weighted RRF）？**
+  * **纯 FTS5 字面检索的缺陷**：用户口语化提问（如 `版块 消费呢`、`大家不敢花钱利好什么`）与正式券商研报（写的是 `食品饮料`、`社零数据`、`内需提振`）字面完全不同，纯关键词搜索会出现 `0` 命中，靠人工维护同义词表也无法穷举；
+  * **纯向量检索的短板**：稠密向量对 6 位数字股票代码（如 `301536`）或特定芯片型号（如 `HBM3e`）容易产生语义模糊；
+  * **加权 RRF 融合**：主路（权重 `1.0`）使用硅基流动免费的 **`BAAI/bge-m3`** 理解任意自然语言提问并精确定位长研报中得分最高的核心段落切片（`matched_chunk`）；辅路（权重 `0.45`）仅在命中精确代码/专有名词时予以提权兜底，彻底兼顾语义泛化与代码精确度。
 
-使用 Python 原生 `APScheduler`（见 `main.py` 中的 `cmd_serve`）：
-- 天然共享进程内的 `.env` 配置与 `core.config` 日志器；
-- 通过 `_safe_scheduled_run` 捕获单个 Agent 的运行期异常，**单个 Agent 报错绝不会导致整个容器退出**；
-- 内置 `max_instances=1`、`coalesce=True` 与 `misfire_grace_time=300`，防止任务堆积与并发冲突。
+### 2. “快慢双库”情报协同架构
+* **快流（`telegraph_monitor`，每 5 分钟）**：原生直连财联社、华尔街见闻、同花顺、富途四大快讯流（100% 补齐官方详情页 URL 与源站编辑标红 `is_vip` 标记）。经「SHA1 指纹去重 -> 本地零成本黑白名单与 Bigram 跨平台查重 -> DeepSeek 批量定级推演板块」三级漏斗后，仅 `S/A` 级推送飞书，并对所有非噪音电报自动生成包含【受影响板块+传导逻辑】的语义向量。
+* **慢流（`depth_sync`，每 1 小时）**：0 Token 增量同步东财持牌券商行业研报（附官方 PDF）、第一财经深度特稿、华尔街见闻免费长文（自动加冕 `is_trading_desk=1` 标记 **《追风交易台》及高盛/大摩/瑞银等外资大行研报拆解**）。入库后自动按 `900` 字自然段落切片（注入来源/行业/机构/标题前缀）并写入 `depth_article_vectors`。
 
-### 2. 代码与调度表只读热挂载（免重构建）
-在 `docker-compose.yml` 中将 `./core`、`./agents`、`./main.py`、`./schedules.yaml` 以 `:ro`（只读）方式挂载进容器：
-- **平时调优 Prompt 或增删订阅源**：在宿主机保存代码（或 `git pull`），**无需重新 `docker compose build`**，下一次定时触发或手动 `docker exec` 立即生效；
-- **新增或修改定时时间**：编辑 `schedules.yaml` 后执行 `docker compose restart`（耗时 1 秒）即可重载时间表；
-- **何时才需要重新 build**：仅在修改了 `requirements.txt` 新增第三方 Python 库时，执行 `docker compose up -d --build`。
+### 3. 单容器双线程共生：无需公网 IP 与域名实现双向交互
+在 `python main.py serve` 进程内：
+* **主线程**运行 `APScheduler`，通过异常隔离包装器 `_safe_scheduled_run` 调度所有定时任务（单个任务网络超时绝不拖垮容器，内置 `max_instances=1` 防重叠）；
+* **后台守护线程**绑定独立 `asyncio` 事件循环运行飞书官方 `lark-oapi` WebSocket 客户端，容器主动向外连接飞书网关，**零公网端口暴露、零 SSL 证书维护、零反向代理**，安全且响应延迟低于 100ms。
 
-### 3. 本地调试与线上容器无缝兼容
-- **数据源地址切换**：本地调试通过 `.env` 配置 `RSSHUB_BASE_URL=http://127.0.0.1:1200`（配合 SSH 端口转发 `ssh -L 1200:127.0.0.1:1200 ubuntu@服务器IP`）；服务器上 `docker-compose.yml` 默认指向 Docker 内网 `http://rsshub:1200`。
-- **分级试运行开关**：统一在 `main.py run <agent>` 提供 `--collect-only`（只测采集）和 `--dry-run`（只跑生成、不推飞书），避免调试期往正式飞书群刷屏。
+### 4. 只读代码热挂载（`:ro`）与读写数据隔离（`./data`）
+在 `docker-compose.yml` 中：
+* `./core`、`./agents`、`./quant`、`./scripts`、`./main.py`、`./schedules.yaml` 全部以 **`:ro`（只读）** 挂载——日常在服务器上 `git pull` 修改策略、提示词或定时配置后，**无需漫长的 `docker compose build`，只需 `docker compose restart`（3 秒）即刻生效**（仅当 `requirements.txt` 新增第三方包时才需 `--build`）。
+* 所有运行时写入（`data/news.db` 及其 `.db-wal`、断点文件 `data/backfill_checkpoint.json`、量化财报缓存 `data/quant_cache/`）100% 收敛至宿主机 `./data` 目录；量化脚本内置可写性自动探测，在容器只读挂载环境下自动无缝切换缓存至 `/app/data/quant_cache`。
 
----
+### 5. 40G 小硬盘永久免维护防爆设计
+系统每日凌晨 `03:00` 空闲窗口自动执行分级 TTL 轮转与 `PRAGMA wal_checkpoint(TRUNCATE)`，并同步清理 `FTS5` 与向量子表孤儿记录：
 
-## 三、如何新增一个 Agent？（标准 3 步 SOP）
-
-假设我们要新增第 2 个 Agent **`tech_hotspot`**（晚间科技热榜）：
-
-### 第 1 步：创建业务模块 `agents/tech_hotspot/agent.py`
-
-直接复用 `core/` 提供的配置、日志、LLM 与飞书通知器：
-
-```python
-from core.config import Settings, get_logger
-from core.llm import LLMClient
-from core.notify.feishu import FeishuNotifier
-
-logger = get_logger("agents.tech_hotspot")
-
-
-def run(
-    settings: Settings | None = None,
-    *,
-    dry_run: bool = False,
-    collect_only: bool = False,
-) -> str:
-    """晚间科技热榜 Agent 主入口。"""
-    cfg = settings or Settings.from_env()
-    # 1. 拉取数据 ...
-    raw_data = "..."
-    if collect_only:
-        print(raw_data)
-        return raw_data
-
-    # 2. 调用大模型总结
-    content = LLMClient(cfg).chat(
-        system_prompt="你是科技资讯编辑...",
-        user_prompt=raw_data,
-    )
-    print(content)
-
-    # 3. 推送飞书（也可传 receive_id 发往不同的群）
-    if not dry_run:
-        FeishuNotifier(cfg).send_text(content)
-    return content
-```
-
-### 第 2 步：在 `agents/registry.py` 登记一行
-
-```python
-from agents.tech_hotspot.agent import run as run_tech_hotspot
-
-AGENT_REGISTRY = {
-    # ... 已有 Agent
-    "tech_hotspot": AgentSpec(
-        name="tech_hotspot",
-        title="晚间科技热榜 Agent",
-        description="汇总 IT之家、少数派与微博科技热榜，每晚推送。",
-        default_cron="0 20 * * *",
-        doc_path="docs/agents/02-tech-hotspot.md",
-        runner=run_tech_hotspot,
-    ),
-}
-```
-
-### 第 3 步：在 `schedules.yaml` 开启定时 & 编写配套文档
-
-1. 在 `schedules.yaml` 的 `jobs:` 下添加：
-   ```yaml
-   tech_hotspot:
-     enabled: true
-     cron: "0 20 * * *"
-   ```
-2. 本地验证：`python main.py run tech_hotspot --dry-run`
-3. 在 `docs/agents/02-tech-hotspot.md` 补齐设计说明，并在 `docs/_sidebar.md` 加上目录链接。
-4. 服务器拉取代码并执行 `sudo docker compose restart` 即可上线。
+| 数据类别 | 保留周期 | 业务原因 |
+|---|---|---|
+| 盘口异动流水账 / 噪音 (`RULE_SKIPPED` / `NOISE`) | **30 天**（且不生成向量） | 仅留短期备查，节省 80% 向量与存储空间 |
+| 普通一般快讯 (`B` 级) | **365 天** | 满足一年内行业事件回溯 |
+| 重磅催化快讯 (`S` / `A` 级及已推送飞书记录) | **永久保留** | 核心历史催化资产，体积占比极小 |
+| 普通深度文章与行业研报 (`is_trading_desk=0`) | **540 天（1.5 年）** | 覆盖完整跨年度行业景气周期 |
+| 👑《追风交易台》与外资投行研报精解 (`is_trading_desk=1`) | **永久保留** | 高盛/大摩/瑞银等高价值深度资料永久沉淀 |
+| Docker 容器标准输出日志 (`json-file`) | **`20MB × 3 = 60MB` 封顶** | 杜绝长期运行容器日志撑爆系统盘 |
 
 ---
 
-## 四、服务器部署与日常运维速查
+## 三、标准扩展规范：如何 3 步新增一个定时 Agent？
 
-```bash
-# 1. 首次在服务器部署
-git clone <你的仓库地址> /home/ubuntu/agent-learning
-cd /home/ubuntu/agent-learning
-cp .env.example .env
-nano .env                     # 填入 DeepSeek Key 与飞书凭证，并设置 RSSHUB_BASE_URL=http://rsshub:1200
-chmod 600 .env
-
-# 确认服务器 RSSHub 容器所在的网络名（如 rsshub_default 或 docker_default）
-sudo docker ps --format "table {{.Names}}\t{{.Networks}}" | grep rsshub
-# 若网络名为 docker_default，可在 .env 中加一行 DOCKER_SHARED_NETWORK=docker_default
-
-# 构建并后台启动常驻调度容器
-sudo docker compose up -d --build
-
-# 2. 日常运维常用命令
-sudo docker logs --tail 100 -f agents-runner                     # 实时查看调度与运行日志
-sudo docker exec agents-runner python main.py list               # 查看容器内注册的 Agent
-sudo docker exec agents-runner python main.py run daily_news     # 随时手动触发一次推送
-sudo docker compose restart                                      # 修改 schedules.yaml 或 .env 后生效
-```
+1. **实现业务入口**：在 `agents/<your_agent>/agent.py` 中编写 `run(settings=None, *, dry_run=False, collect_only=False) -> str`，直接复用 `core.config`、`core.llm.LLMClient`、`core.embedding.EmbeddingClient`、`core.storage.news_db.NewsRepository` 与 `core.notify.feishu.FeishuNotifier`。
+2. **注册 Agent 元信息**：在 `agents/registry.py` 的 `AGENT_REGISTRY` 中登记一行 `AgentSpec`。
+3. **配置 Cron 并重启**：在 `schedules.yaml` 中开启 `enabled: true` 与 `cron` 表达式，本地跑通 `python main.py run <your_agent> --dry-run` 后，服务器执行 `git pull && docker compose restart` 即可上线。

@@ -13,6 +13,7 @@ import json
 
 from agents.depth_sync.collector import collect_incremental_depth_articles
 from core.config import Settings, get_logger
+from core.embedding import EmbeddingClient
 from core.storage.news_db import NewsRepository
 
 logger = get_logger("agents.depth_sync")
@@ -53,8 +54,28 @@ def run(
     stats = repo.get_depth_summary()
     desk_hits = [x for x in inserted if x["is_trading_desk"]]
 
+    # 若已配置 EMBEDDING_API_KEY，自动对本轮新增及近期未向量化长文补齐 BAAI/bge-m3 语义切片向量
+    vec_res = {"embedded_articles": 0, "embedded_chunks": 0}
+    embed_client = EmbeddingClient(cfg)
+    if embed_client.is_configured():
+        try:
+            vec_res = repo.embed_pending_records(
+                embed_client,
+                depth_limit=max(len(inserted), 50),
+                flash_limit=0,
+            )
+            if vec_res["embedded_articles"] > 0:
+                logger.info(
+                    "🧠 深度长文增量向量化完成 | model=%s | 新增向量化=%s 篇 (%s 个语义切片)",
+                    embed_client.model,
+                    vec_res["embedded_articles"],
+                    vec_res["embedded_chunks"],
+                )
+        except Exception as exc:
+            logger.warning("深度长文增量向量化暂跳过（不影响正文入库，下轮自动补齐）: %s", exc)
+
     logger.info(
-        "[2/2] 深度长文同步与 FTS5 索引更新完成 | 本轮新增=%s 篇 (其中追风交易台/外资研报=%s 篇) | 历史库累计=%s 篇",
+        "[2/2] 深度长文同步与索引更新完成 | 本轮新增=%s 篇 (其中追风交易台/外资研报=%s 篇) | 历史库累计=%s 篇",
         len(inserted),
         len(desk_hits),
         stats["total"],
@@ -64,6 +85,7 @@ def run(
         "newly_inserted": len(inserted),
         "new_trading_desk_count": len(desk_hits),
         "new_trading_desk_titles": [x["title"] for x in desk_hits],
+        "newly_embedded_articles": vec_res["embedded_articles"],
         "db_depth_stats": stats,
     }
     out = json.dumps(result, ensure_ascii=False, indent=2)

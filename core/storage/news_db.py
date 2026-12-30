@@ -16,29 +16,25 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from core.embedding import EmbeddingClient
 
 # 匹配常见快讯前缀（如“财联社12月24日电，”、“【标题】”）以便生成更稳定的内容去重指纹
 _PREFIX_CLEAN_RE = re.compile(r"^(?:【[^】]{1,60}】\s*)?(?:财联社|同花顺|新浪财经|富途资讯|华尔街见闻)?\d{0,2}月?\d{0,2}日?(?:电|讯)[，,：:\s]*")
 _NON_WORD_RE = re.compile(r"\s+")
 _CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff])")
 _FTS_CLEAN_RE = re.compile(r"[^\u4e00-\u9fffa-zA-Z0-9]+")
-_QUESTION_STOP_RE = re.compile(
-    r"请问|帮我|帮忙|看看|查查|查一下|搜一下|分析一下|分析下|讲讲|说说|最近|近期|今天|昨日|昨天|前天|本周|"
-    r"目前|现在|关于|有关|有哪些|有什么|什么|怎么看|怎么样|如何|为什么|能不能|可以吗|是不是|"
-    r"方面的|相关的|相关|板块|概念股|概念|行业|方向|消息|新闻|动态|情况|最新"
-)
+_EXACT_CODE_OR_TICKER_RE = re.compile(r"[a-zA-Z0-9]{2,}")
 
 
 def to_fts_tokens(text: str) -> str:
     """
     将中英文混合文本转换为兼容 SQLite FTS5 unicode61 位置短语索引的词元序列。
-
-    设计原因（WHY）：
-      SQLite 原生 trigram 分词器无法召回 1~2 字的中文核心词（如“钨”、“芯片”、“茅台”、“高盛”），
-      而引入 jieba 分词会额外消耗约 60MB 容器内存且易切碎新兴金融专有名词。
-      此处将每个汉字切为独立位置词元、连续英文与数字（如 AI、301536、HBM）保持完整词元，
-      配合 FTS5 双引号相邻位置短语匹配（如 `"芯 片"`），既零内存依赖，又对任意字长中文词实现 100% 精准召回与 BM25 排序。
+    作为 AI 向量语义检索的精确代码/专有名词辅助通道（Hybrid RRF 融合）与无向量密钥时的降级兜底。
     """
     if not text:
         return ""
@@ -49,40 +45,19 @@ def to_fts_tokens(text: str) -> str:
 
 def extract_fts_query_expr(raw_query: str) -> str:
     """
-    从用户的关键词或自然语言提问中提取核心实体词，构建安全的 SQLite FTS5 MATCH 布尔短语表达式。
-    例如：“今天芯片和固态电池有什么新消息？” -> '"芯 片" OR "固 态 电 池"'。
+    按自然标点与空白提取纯字面精确短语表达式（不做任何硬编码同义词或人工停用词替换，语义理解全权交由 AI 向量模型负责）。
+    主要用于精确锁定股票代码（如 `301536`）、英文型号（如 `HBM3e`）或专有栏目名（如 `追风交易台`）。
     """
     q = (raw_query or "").strip()
     if not q:
         return ""
-
-    # 先按标点与常见并列连词切分，并剥离口语化提问虚词
-    stripped = _QUESTION_STOP_RE.sub(" ", q)
-    chunks = [
-        c.strip()
-        for c in re.split(r"[，,。！？?；;、/|\s]+|(?:以及|或者|还是|和|与|及|跟)", stripped)
-        if c.strip()
-    ]
-    if not chunks:
-        chunks = [c.strip() for c in re.split(r"[^\u4e00-\u9fffa-zA-Z0-9]+", q) if c.strip()]
-
+    parts = [p.strip() for p in _FTS_CLEAN_RE.split(q) if p.strip()]
     phrases: list[str] = []
-    for ch in chunks:
-        tok = to_fts_tokens(ch)
-        if not tok:
-            continue
-        phrases.append(f'"{tok}"')
-        # 若自然语言切出的连续汉字片段较长（>4个汉字，如“小金属供需定价”），同时补充双字二元滑窗兜底提高召回弹性
-        cjk_only = "".join(re.findall(r"[\u4e00-\u9fff]", ch))
-        if len(cjk_only) > 4:
-            for i in range(0, len(cjk_only) - 1, 2):
-                sub_tok = to_fts_tokens(cjk_only[i : i + 2])
-                if sub_tok:
-                    phrases.append(f'"{sub_tok}"')
-
-    # 去重并限制最大 OR 子句数量，保证毫秒级检索性能
-    unique_phrases = list(dict.fromkeys(phrases))[:16]
-    return " OR ".join(unique_phrases)
+    for part in parts[:10]:
+        tok = to_fts_tokens(part)
+        if tok:
+            phrases.append(f'"{tok}"')
+    return " OR ".join(dict.fromkeys(phrases))
 
 
 @dataclass(frozen=True)
@@ -242,6 +217,35 @@ class NewsRepository:
                     meta_seg,
                     content_seg
                 );
+
+                -- 深度长文 AI 语义向量切片表（单篇长文切成最多 6 段 float16 归一化向量，供 NumPy 毫秒级余弦检索）
+                CREATE TABLE IF NOT EXISTS depth_article_vectors (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    article_id  INTEGER NOT NULL,
+                    chunk_idx   INTEGER NOT NULL,
+                    chunk_text  TEXT NOT NULL,
+                    model       TEXT NOT NULL,
+                    dim         INTEGER NOT NULL,
+                    embedding   BLOB NOT NULL,
+                    created_at  TEXT NOT NULL,
+                    UNIQUE(article_id, chunk_idx, model)
+                );
+                CREATE INDEX IF NOT EXISTS idx_depth_vec_model_dim
+                    ON depth_article_vectors(model, dim);
+                CREATE INDEX IF NOT EXISTS idx_depth_vec_article
+                    ON depth_article_vectors(article_id);
+
+                -- 7×24 高价值财经电报 AI 语义向量表（过滤盘口噪音后按单条电报存储 float16 归一化向量）
+                CREATE TABLE IF NOT EXISTS news_flash_vectors (
+                    flash_id    INTEGER NOT NULL,
+                    model       TEXT NOT NULL,
+                    dim         INTEGER NOT NULL,
+                    embedding   BLOB NOT NULL,
+                    created_at  TEXT NOT NULL,
+                    PRIMARY KEY (flash_id, model)
+                );
+                CREATE INDEX IF NOT EXISTS idx_flash_vec_model_dim
+                    ON news_flash_vectors(model, dim);
                 """
             )
             # 兼容升级已有旧版 news.db：若缺少 is_vip 字段则自动无损补齐列
@@ -519,10 +523,13 @@ class NewsRepository:
             )
             deleted_normal = int(cur_normal.rowcount or 0)
 
-            # 同步清理电报 FTS5 虚拟表中已删除主表记录的残留索引项，避免索引碎片膨胀
+            # 同步清理电报 FTS5 虚拟表与语义向量表中已删除主表记录的残留项，避免索引碎片膨胀
             if deleted_noise > 0 or deleted_normal > 0:
                 conn.execute(
                     "DELETE FROM news_flashes_fts WHERE rowid NOT IN (SELECT id FROM news_flashes);"
+                )
+                conn.execute(
+                    "DELETE FROM news_flash_vectors WHERE flash_id NOT IN (SELECT id FROM news_flashes);"
                 )
 
         # 若发生了批量清理或日常凌晨维护，主动触发 TRUNCATE 检查点将 .db-wal 日志归零回收磁盘
@@ -768,4 +775,447 @@ class NewsRepository:
                 conn.execute(
                     "DELETE FROM depth_articles_fts WHERE rowid NOT IN (SELECT id FROM depth_articles);"
                 )
+                conn.execute(
+                    "DELETE FROM depth_article_vectors WHERE article_id NOT IN (SELECT id FROM depth_articles);"
+                )
         return deleted
+
+    # ==================== AI 语义向量（BAAI/bge-m3）入库与混合检索（Hybrid RAG） ====================
+
+    def get_vector_summary(self, model: str) -> dict[str, int]:
+        """统计指定 Embedding 模型在深度长文库与快讯库中的向量覆盖进度。"""
+        with self._connect() as conn:
+            depth_total = conn.execute("SELECT COUNT(*) FROM depth_articles").fetchone()[0]
+            depth_embedded = conn.execute(
+                "SELECT COUNT(DISTINCT article_id) FROM depth_article_vectors WHERE model = ?",
+                (model,),
+            ).fetchone()[0]
+            depth_chunks = conn.execute(
+                "SELECT COUNT(*) FROM depth_article_vectors WHERE model = ?",
+                (model,),
+            ).fetchone()[0]
+            flash_eligible = conn.execute(
+                """
+                SELECT COUNT(*) FROM news_flashes
+                WHERE filter_status != 'RULE_SKIPPED' AND importance != 'NOISE'
+                """
+            ).fetchone()[0]
+            flash_embedded = conn.execute(
+                "SELECT COUNT(*) FROM news_flash_vectors WHERE model = ?",
+                (model,),
+            ).fetchone()[0]
+            return {
+                "depth_total": int(depth_total),
+                "depth_embedded": int(depth_embedded),
+                "depth_chunks": int(depth_chunks),
+                "flash_eligible": int(flash_eligible),
+                "flash_embedded": int(flash_embedded),
+            }
+
+    def fetch_unembedded_depth_articles(self, model: str, limit: int = 40) -> list[dict]:
+        """按发布时间由近及远捞取尚未生成指定模型语义向量的深度研报与长文。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.source_name, d.category, d.author_or_org,
+                       d.title, d.content, d.is_trading_desk, d.published_at
+                FROM depth_articles d
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM depth_article_vectors v
+                    WHERE v.article_id = d.id AND v.model = ?
+                )
+                ORDER BY d.published_at DESC, d.id DESC
+                LIMIT ?
+                """,
+                (model, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def fetch_unembedded_flashes(
+        self,
+        model: str,
+        limit: int = 120,
+        *,
+        include_unscored_new: bool = False,
+    ) -> list[dict]:
+        """
+        按发布时间由近及远捞取尚未向量化的高价值财经电报（自动跳过盘口流水账噪音 RULE_SKIPPED / NOISE）。
+        默认优先向量化已完成大模型板块推演（LLM_SCORED）的电报，使向量同时蕴含隐性产业链标签。
+        """
+        status_clause = (
+            "f.filter_status != 'RULE_SKIPPED' AND f.importance != 'NOISE'"
+            if include_unscored_new
+            else "f.filter_status = 'LLM_SCORED' AND f.importance != 'NOISE'"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT f.id, f.source_name, f.title, f.content,
+                       f.sectors_json, f.impact_reason, f.published_at
+                FROM news_flashes f
+                WHERE {status_clause}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM news_flash_vectors v
+                      WHERE v.flash_id = f.id AND v.model = ?
+                  )
+                ORDER BY f.published_at DESC, f.id DESC
+                LIMIT ?
+                """,
+                (model, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def embed_pending_records(
+        self,
+        embed_client: "EmbeddingClient",
+        *,
+        depth_limit: int = 40,
+        flash_limit: int = 120,
+        include_unscored_flashes: bool = False,
+    ) -> dict[str, int]:
+        """
+        增量将尚未向量化的深度长文与高价值快讯批量编码为 BAAI/bge-m3 float16 语义向量并写入 SQLite。
+        供 `depth_sync`、`telegraph_monitor` 增量钩子及 `scripts/backfill_embeddings.py` 复用。
+        """
+        from core.embedding import build_flash_embed_text, split_depth_article_chunks
+
+        if not embed_client.is_configured():
+            return {"embedded_articles": 0, "embedded_chunks": 0, "embedded_flashes": 0}
+
+        model_name = embed_client.model
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        embedded_articles = 0
+        embedded_chunks = 0
+        embedded_flashes = 0
+
+        # 1. 批量切片并向量化深度长文/券商研报
+        if depth_limit > 0:
+            pending_depths = self.fetch_unembedded_depth_articles(model_name, limit=depth_limit)
+            if pending_depths:
+                chunk_meta: list[tuple[int, int, str]] = []
+                embed_inputs: list[str] = []
+                for art in pending_depths:
+                    pairs = split_depth_article_chunks(
+                        source_name=art["source_name"],
+                        category=art["category"],
+                        author_or_org=art["author_or_org"],
+                        title=art["title"],
+                        content=art["content"],
+                        is_trading_desk=bool(art["is_trading_desk"]),
+                    )
+                    for idx, (raw_chunk, emb_input) in enumerate(pairs):
+                        chunk_meta.append((int(art["id"]), idx, raw_chunk))
+                        embed_inputs.append(emb_input)
+
+                vectors = embed_client.embed_texts(embed_inputs, batch_size=20)
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO depth_article_vectors (
+                            article_id, chunk_idx, chunk_text, model, dim, embedding, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (aid, cidx, ctext, model_name, dim, vec_bytes, now_str)
+                            for (aid, cidx, ctext), (vec_bytes, dim) in zip(chunk_meta, vectors)
+                        ],
+                    )
+                embedded_articles = len(pending_depths)
+                embedded_chunks = len(vectors)
+
+        # 2. 批量向量化高价值 7×24 财经电报
+        if flash_limit > 0:
+            pending_flashes = self.fetch_unembedded_flashes(
+                model_name,
+                limit=flash_limit,
+                include_unscored_new=include_unscored_flashes,
+            )
+            if pending_flashes:
+                flash_ids: list[int] = []
+                flash_inputs: list[str] = []
+                for f in pending_flashes:
+                    try:
+                        secs = " ".join(json.loads(f.get("sectors_json") or "[]"))
+                    except json.JSONDecodeError:
+                        secs = str(f.get("sectors_json") or "")
+                    flash_ids.append(int(f["id"]))
+                    flash_inputs.append(
+                        build_flash_embed_text(
+                            source_name=f["source_name"],
+                            title=f["title"],
+                            content=f["content"],
+                            sectors_text=secs,
+                            impact_reason=f.get("impact_reason") or "",
+                        )
+                    )
+
+                f_vectors = embed_client.embed_texts(flash_inputs, batch_size=20)
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO news_flash_vectors (
+                            flash_id, model, dim, embedding, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (fid, model_name, dim, vec_bytes, now_str)
+                            for fid, (vec_bytes, dim) in zip(flash_ids, f_vectors)
+                        ],
+                    )
+                embedded_flashes = len(f_vectors)
+
+        return {
+            "embedded_articles": embedded_articles,
+            "embedded_chunks": embedded_chunks,
+            "embedded_flashes": embedded_flashes,
+        }
+
+    def search_depth_articles_vector(
+        self,
+        query_vec: np.ndarray,
+        *,
+        model: str,
+        limit: int = 5,
+        min_score: float = 0.36,
+    ) -> list[dict]:
+        """
+        基于 NumPy 分块流式矩阵内积（峰值内存 < 25MB，支持十万级切片毫秒检索）计算深度长文余弦相似度。
+        自动聚合单篇文章得分最高的核心证据切片（`matched_chunk`），直接定位长研报中最契合提问的段落。
+        """
+        dim = int(query_vec.shape[0])
+        expected_bytes = dim * 2
+        best_by_article: dict[int, tuple[float, str]] = {}
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                SELECT article_id, chunk_text, embedding
+                FROM depth_article_vectors
+                WHERE model = ? AND dim = ?
+                """,
+                (model, dim),
+            )
+            while True:
+                rows = cur.fetchmany(4096)
+                if not rows:
+                    break
+                valid = [r for r in rows if len(r["embedding"]) == expected_bytes]
+                if not valid:
+                    continue
+                blob = b"".join(r["embedding"] for r in valid)
+                mat = np.frombuffer(blob, dtype=np.float16).reshape(len(valid), dim).astype(np.float32)
+                sims = mat @ query_vec
+                hit_idxs = np.flatnonzero(sims >= min_score)
+                for i in hit_idxs:
+                    aid = int(valid[i]["article_id"])
+                    sc = float(sims[i])
+                    prev = best_by_article.get(aid)
+                    if prev is None or sc > prev[0]:
+                        best_by_article[aid] = (sc, str(valid[i]["chunk_text"]))
+
+            if not best_by_article:
+                return []
+
+            top_pairs = sorted(best_by_article.items(), key=lambda kv: kv[1][0], reverse=True)[:limit]
+            top_ids = [aid for aid, _ in top_pairs]
+            placeholders = ",".join("?" for _ in top_ids)
+            art_map = {
+                int(r["id"]): dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, source_name, category, author_or_org, title,
+                           content, url, pdf_url, char_count, is_trading_desk, published_at
+                    FROM depth_articles
+                    WHERE id IN ({placeholders})
+                    """,
+                    top_ids,
+                ).fetchall()
+            }
+
+        results: list[dict] = []
+        for aid, (score, best_chunk) in top_pairs:
+            art = art_map.get(aid)
+            if art is not None:
+                art["sim_score"] = round(score, 4)
+                art["matched_chunk"] = best_chunk
+                results.append(art)
+        return results
+
+    def search_flashes_vector(
+        self,
+        query_vec: np.ndarray,
+        *,
+        model: str,
+        limit: int = 10,
+        min_score: float = 0.36,
+    ) -> list[dict]:
+        """基于 NumPy 分块流式余弦相似度检索历史 7×24 高价值财经电报。"""
+        dim = int(query_vec.shape[0])
+        expected_bytes = dim * 2
+        scored_ids: list[tuple[int, float]] = []
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                SELECT flash_id, embedding
+                FROM news_flash_vectors
+                WHERE model = ? AND dim = ?
+                """,
+                (model, dim),
+            )
+            while True:
+                rows = cur.fetchmany(4096)
+                if not rows:
+                    break
+                valid = [r for r in rows if len(r["embedding"]) == expected_bytes]
+                if not valid:
+                    continue
+                blob = b"".join(r["embedding"] for r in valid)
+                mat = np.frombuffer(blob, dtype=np.float16).reshape(len(valid), dim).astype(np.float32)
+                sims = mat @ query_vec
+                hit_idxs = np.flatnonzero(sims >= min_score)
+                for i in hit_idxs:
+                    scored_ids.append((int(valid[i]["flash_id"]), float(sims[i])))
+
+            if not scored_ids:
+                return []
+
+            scored_ids.sort(key=lambda kv: kv[1], reverse=True)
+            top_candidates = scored_ids[: limit * 2]
+            cand_ids = [fid for fid, _ in top_candidates]
+            placeholders = ",".join("?" for _ in cand_ids)
+            flash_map = {
+                int(r["id"]): dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, source_name, title, content, url, published_at,
+                           importance, sentiment, sectors_json, impact_reason
+                    FROM news_flashes
+                    WHERE id IN ({placeholders})
+                      AND filter_status != 'RULE_SKIPPED'
+                      AND importance != 'NOISE'
+                    """,
+                    cand_ids,
+                ).fetchall()
+            }
+
+        results: list[dict] = []
+        for fid, score in top_candidates:
+            item = flash_map.get(fid)
+            if item is not None:
+                item["sim_score"] = round(score, 4)
+                results.append(item)
+                if len(results) >= limit:
+                    break
+        return results
+
+    def search_knowledge_hybrid(
+        self,
+        query: str,
+        embed_client: "EmbeddingClient | None",
+        *,
+        depth_limit: int = 3,
+        flash_limit: int = 10,
+        min_sim_score: float = 0.36,
+    ) -> dict:
+        """
+        AI 语义向量为主（BAAI/bge-m3）+ FTS5 精确股票代码/型号为辅的混合检索引擎（Weighted RRF 融合）。
+
+        工作机制：
+          1. 只要配置了 `EMBEDDING_API_KEY`，直接用向量模型理解用户任意自然语言提问（如“版块 消费呢”、“大家不敢花钱利好谁”）；
+          2. 若首次提问时向量表尚为空，自动热启动编码最新 20 篇深度研报 + 60 条高优电报（约 1~2 秒），保证开箱即用；
+          3. 同时用轻量 FTS5 辅助锁定 6 位股票代码（如 `301536`）或英文芯片型号（如 `HBM3e`），经加权 RRF 融合排序；
+          4. 若未配置向量密钥或接口异常，平滑降级至 FTS5 并如实返回检索模式标识。
+        """
+        fts_depths = self.search_depth_articles_fts(query, limit=max(depth_limit * 2, 6))
+        fts_flashes = self.search_flashes_fts(query, limit=max(flash_limit * 2, 12))
+
+        if embed_client is None or not embed_client.is_configured():
+            return {
+                "mode": "fts5_only",
+                "model": "",
+                "depths": fts_depths[:depth_limit],
+                "flashes": fts_flashes[:flash_limit],
+            }
+
+        # 首次启用且向量表为空时，自动热启动编码近期核心数据，避免冷启动 0 向量命中
+        vec_stats = self.get_vector_summary(embed_client.model)
+        if vec_stats["depth_chunks"] == 0 and vec_stats["flash_embedded"] == 0:
+            if vec_stats["depth_total"] > 0 or vec_stats["flash_eligible"] > 0:
+                self.embed_pending_records(
+                    embed_client,
+                    depth_limit=20,
+                    flash_limit=60,
+                    include_unscored_flashes=True,
+                )
+
+        query_vec = embed_client.embed_query(query)
+        vec_depths = self.search_depth_articles_vector(
+            query_vec,
+            model=embed_client.model,
+            limit=max(depth_limit * 3, 10),
+            min_score=min_sim_score,
+        )
+        vec_flashes = self.search_flashes_vector(
+            query_vec,
+            model=embed_client.model,
+            limit=max(flash_limit * 2, 16),
+            min_score=min_sim_score,
+        )
+
+        # 仅当用户提问中明确包含股票代码/英文数字型号时，才允许未被向量召回的纯 FTS 精确命中参与补充，彻底杜绝中文口语字面噪音干扰
+        has_exact_code = bool(_EXACT_CODE_OR_TICKER_RE.search(query))
+
+        merged_depths = _rrf_merge_records(
+            vec_items=vec_depths,
+            fts_items=fts_depths,
+            limit=depth_limit,
+            allow_fts_only=has_exact_code,
+        )
+        merged_flashes = _rrf_merge_records(
+            vec_items=vec_flashes,
+            fts_items=fts_flashes,
+            limit=flash_limit,
+            allow_fts_only=has_exact_code,
+        )
+
+        return {
+            "mode": "vector_hybrid",
+            "model": embed_client.model,
+            "depths": merged_depths,
+            "flashes": merged_flashes,
+        }
+
+
+def _rrf_merge_records(
+    *,
+    vec_items: list[dict],
+    fts_items: list[dict],
+    limit: int,
+    allow_fts_only: bool,
+    rrf_k: int = 60,
+) -> list[dict]:
+    """
+    使用加权倒数排名融合（Weighted Reciprocal Rank Fusion）合并 AI 向量召回列表与精确字面召回列表。
+    AI 语义向量权重为 1.0（主干），FTS5 精确命中权重为 0.45（为同时命中代码/专有名词的高相关结果加分置顶）。
+    """
+    by_id: dict[int, dict] = {}
+    scores: dict[int, float] = {}
+
+    for rank, item in enumerate(vec_items):
+        rid = int(item["id"])
+        by_id[rid] = item
+        scores[rid] = scores.get(rid, 0.0) + 1.0 / (rrf_k + rank + 1)
+
+    for rank, item in enumerate(fts_items):
+        rid = int(item["id"])
+        if rid in by_id:
+            # 已被 AI 语义向量召回，同时又有精确词命中：予以双重确认加权提权
+            scores[rid] += 0.45 / (rrf_k + rank + 1)
+        elif allow_fts_only:
+            # 查询含明确代码/英文型号（如 301536、HBM3e），保留精确命中兜底
+            by_id[rid] = item
+            scores[rid] = scores.get(rid, 0.0) + 0.45 / (rrf_k + rank + 1)
+
+    ranked_ids = sorted(scores.keys(), key=lambda i: scores[i], reverse=True)[:limit]
+    return [by_id[i] for i in ranked_ids]

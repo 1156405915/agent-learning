@@ -18,6 +18,7 @@ from agents.telegraph_monitor.prompts import (
     parse_llm_triage_json,
 )
 from core.config import Settings, get_logger
+from core.embedding import EmbeddingClient
 from core.llm import LLMClient
 from core.notify.feishu import FeishuNotifier
 from core.storage.news_db import NewsRepository
@@ -230,6 +231,25 @@ def run(
         ",".join(cfg.telegraph_push_levels),
         len(alerts_to_push),
     )
+
+    # 对本轮刚完成大模型板块推演的非噪音电报，同步生成 BAAI/bge-m3 语义向量（融合受影响板块与传导逻辑）
+    embed_client = EmbeddingClient(cfg)
+    if embed_client.is_configured():
+        try:
+            vec_res = repo.embed_pending_records(
+                embed_client,
+                depth_limit=0,
+                flash_limit=80,
+                include_unscored_flashes=False,
+            )
+            if vec_res["embedded_flashes"] > 0:
+                logger.info(
+                    "🧠 高价值电报增量向量化完成 | model=%s | 新增向量=%s 条",
+                    embed_client.model,
+                    vec_res["embedded_flashes"],
+                )
+        except Exception as exc:
+            logger.warning("电报增量向量化暂跳过（不影响告警推送，下轮自动补齐）: %s", exc)
 
     now_dt = datetime.now()
     in_quiet = is_in_quiet_window(now_dt, cfg.quiet_hours_start, cfg.quiet_hours_end)

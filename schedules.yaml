@@ -7,13 +7,13 @@ timezone: Asia/Shanghai
 jobs:
   telegraph_monitor:
     enabled: true
-    cron: "*/5 * * * *"      # 每 5 分钟采集四大源快讯写入 SQLite+FTS5，S/A 级重磅实时推飞书（23:30~07:30 自动静默）
+    cron: "*/5 * * * *"      # 每 5 分钟采集四源快讯写入 SQLite 并自动生成高优电报向量，S/A 级重磅推飞书（23:30~07:30 静默）
     description: "7×24 财经快讯采集入库与突发重磅电报推送"
 
   depth_sync:
     enabled: true
-    cron: "0 * * * *"        # 每整点 1 小时增量同步东财行业研报 + 第一财经深度 + 华尔街见闻免费长文（0 Token 建 FTS5 全文索引）
-    description: "三源深度投研长文与券商研报每小时增量同步"
+    cron: "0 * * * *"        # 每整点 1 小时增量同步三大深度源（东财研报/一财/见闻追风交易台）并自动切片生成 BAAI/bge-m3 语义向量
+    description: "三源深度投研长文每小时增量同步与语义向量构建"
 
   daily_news:
     enabled: false           # 若已停掉 RSSHub 容器可保持 false，后续可升级为直接读取本地 SQLite 新闻库生成早报

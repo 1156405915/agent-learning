@@ -49,6 +49,9 @@ class Settings:
     llm_api_key: str
     llm_base_url: str
     llm_model: str
+    embedding_api_key: str
+    embedding_base_url: str
+    embedding_model: str
     feishu_app_id: str
     feishu_app_secret: str
     feishu_receive_id: str
@@ -67,13 +70,28 @@ class Settings:
         从环境变量构建配置实例，在读取前自动尝试加载本地 .env 文件。
         """
         load_dotenv_file()
+        llm_api_key = os.getenv("LLM_API_KEY", "").strip()
+        llm_base_url = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+        # Embedding 密钥优先读取 EMBEDDING_API_KEY / SILICONFLOW_API_KEY；若主模型本身就配在硅基流动则自动复用 LLM_API_KEY
+        raw_emb_key = (
+            os.getenv("EMBEDDING_API_KEY", "").strip()
+            or os.getenv("SILICONFLOW_API_KEY", "").strip()
+        )
+        if not raw_emb_key and "siliconflow" in llm_base_url.lower():
+            raw_emb_key = llm_api_key
+
         return cls(
             timezone=os.getenv("TZ", "Asia/Shanghai"),
             rsshub_base_url=os.getenv("RSSHUB_BASE_URL", "http://127.0.0.1:1200").rstrip("/"),
             searxng_base_url=os.getenv("SEARXNG_BASE_URL", "http://127.0.0.1:8181").rstrip("/"),
-            llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-            llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/"),
+            llm_api_key=llm_api_key,
+            llm_base_url=llm_base_url,
             llm_model=os.getenv("LLM_MODEL", "deepseek-chat").strip(),
+            embedding_api_key=raw_emb_key,
+            embedding_base_url=os.getenv(
+                "EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1"
+            ).rstrip("/"),
+            embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip(),
             feishu_app_id=os.getenv("FEISHU_APP_ID", "").strip(),
             feishu_app_secret=os.getenv("FEISHU_APP_SECRET", "").strip(),
             feishu_receive_id=os.getenv(
