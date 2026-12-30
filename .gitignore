@@ -20,3 +20,5 @@ quant/.cache/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/depth_preview.md
+data/backfill_checkpoint.json

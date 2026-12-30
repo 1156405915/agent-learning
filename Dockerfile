@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY core ./core
 COPY agents ./agents
 COPY quant ./quant
+COPY scripts ./scripts
 COPY schedules.yaml main.py ./
 
 # 默认启动常驻定时调度器 + 飞书长连接双向指令中心

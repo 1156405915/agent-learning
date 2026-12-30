@@ -49,6 +49,17 @@ flowchart LR
 ```powershell
 # 手动触发一次三源深度长文增量同步（首次约 15~25 秒，二次无新文仅需 1~2 秒）
 .\.venv\Scripts\python.exe main.py run depth_sync
+
+# 一次性回溯拉取最近 90 天历史深度研报与长文（带 0.35~0.75s 礼貌限速防封 IP 与双层断点续传）
+.\.venv\Scripts\python.exe scripts\backfill_depth_history.py
+```
+
+在服务器 Docker 容器后台挂起执行 90 天历史回溯（断开 SSH 仍持续运行，随时可看日志）：
+
+```bash
+docker compose up -d
+docker exec -d agents-runner python scripts/backfill_depth_history.py
+docker logs -f agents-runner
 ```
 
 在飞书聊天窗口中：

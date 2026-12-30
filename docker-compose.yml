@@ -18,5 +18,6 @@ services:
       - ./core:/app/core:ro
       - ./agents:/app/agents:ro
       - ./quant:/app/quant:ro
+      - ./scripts:/app/scripts:ro
       - ./main.py:/app/main.py:ro
       - ./schedules.yaml:/app/schedules.yaml:ro
