@@ -349,7 +349,7 @@ def _handle_free_qa(question: str, cfg: Settings, repo: NewsRepository) -> tuple
         temperature=0.35,
     )
     footer = f"\n\n---\n*🔎 本次回答已由本地 FTS5 检索引擎关联 `{len(matched_depths)}` 篇深度研报/长文 + `{len(matched_flashes)}` 条相关电报*"
-    return "🧠 AI 投研助理回复（双库 FTS5 增强）", "wathet", answer + footer
+    return "🧠 AI 投研助理回复", "wathet", answer + footer
 
 
 def process_feishu_command(raw_text: str, chat_id: str, cfg: Settings) -> None:

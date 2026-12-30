@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 import json
 import logging
 from pathlib import Path
+import tempfile
 # 容错导入 akquant：Docker 线上轻量容器仅跑实盘全市场选股时无需安装重型回测引擎，仅 --backtest 模式需要
 try:
     import akquant as aq
@@ -68,7 +69,26 @@ CRASH_DROP_BELOW_MA20 = -0.045    # 沪深300收盘低于自身 MA20 超过 4.5%
 
 # ==============================================================================
 
-CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+def _resolve_cache_dir() -> Path:
+    """
+    解析选股与回测缓存目录：
+      - 本地开发优先复用已有的 quant/.cache（保留本地已缓存的百余只回测日线 CSV）；
+      - Docker 容器内因 /app/quant 目录以只读(:ro)挂载，自动无感切换至可读写持久化卷 /app/data/quant_cache。
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    local_cache = Path(__file__).resolve().parent / ".cache"
+    try:
+        local_cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=local_cache, prefix=".rw_", delete=True):
+            pass
+        return local_cache
+    except OSError:
+        fallback_cache = project_root / "data" / "quant_cache"
+        fallback_cache.mkdir(parents=True, exist_ok=True)
+        return fallback_cache
+
+
+CACHE_DIR = _resolve_cache_dir()
 BOND_ETF_CODE = "511010"
 CSI300_ETF_CODE = "510300"
 
