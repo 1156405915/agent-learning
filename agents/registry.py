@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from agents.daily_news.agent import run as run_daily_news
+from agents.depth_sync.agent import run as run_depth_sync
 from agents.telegraph_monitor.agent import run as run_telegraph_monitor
 from core.config import Settings
 
@@ -38,10 +39,18 @@ AGENT_REGISTRY: dict[str, AgentSpec] = {
     "telegraph_monitor": AgentSpec(
         name="telegraph_monitor",
         title="7×24 突发重磅电报采集推送 Agent",
-        description="并发拉取财联社/同花顺/富途快讯写入 SQLite，经本地漏斗与 DeepSeek 定级推演 A 股板块后实时推 S/A 级飞书卡片。",
+        description="并发拉取财联社/华尔街见闻/同花顺/富途快讯写入 SQLite+FTS5，经本地漏斗与 DeepSeek 定级后实时推 S/A 级飞书卡片。",
         default_cron="*/5 * * * *",
         doc_path="docs/agents/02-telegraph-monitor.md",
         runner=run_telegraph_monitor,
+    ),
+    "depth_sync": AgentSpec(
+        name="depth_sync",
+        title="深度长文与券商研报同步 Agent",
+        description="每小时 0 Token 增量同步东财券商行业研报、第一财经深度与华尔街见闻长文至 SQLite+FTS5 全文索引库。",
+        default_cron="0 * * * *",
+        doc_path="docs/agents/04-depth-sync-fts5.md",
+        runner=run_depth_sync,
     ),
 }
 

@@ -34,12 +34,13 @@ _T0_CMD_RE = re.compile(r"^(?:做t|做T|t|T)\s*(\d{6})(?:\s+(\d+))?$")
 _HOLD_ADD_RE = re.compile(r"^(?:持仓|买|买入|加仓)\s+(\d{6})\s+(\d+)(?:\s+([\d.]+))?$")
 _HOLD_DEL_RE = re.compile(r"^(?:删持仓|清仓|卖|删除)\s+(\d{6})$")
 _PICK_CMD_RE = re.compile(r"^(?:选股|小市值)(?:\s+(\d+))?$")
+_SEARCH_CMD_RE = re.compile(r"^(?:搜|搜索|研报)\s+(.+)$")
 
 _QA_SYSTEM_PROMPT = """你是一位专业的 A 股私人量化与事件驱动投研助理，正在飞书上回复主人的提问。
 回答要求：
-1. 优先结合下方提供的【本地数据库最新实时财经快讯】给出有据可依的分析，不要编造未发生的新闻；
-2. 若涉及市场热点，清晰指出传导链条与受益/受损的 A 股细分方向；
-3. 语言干练、结构清晰（使用飞书支持的简洁加粗与分点），控制在 350 字以内，方便手机端一屏阅读。"""
+1. 严格结合下方经本地 FTS5 全文搜索引擎召回的【匹配的深度研报/追风交易台长文】与【匹配的7×24历史/最新快讯】作答，有硬核数字（如增速、目标价、供需测算）务必引用，不瞎编未发生的新闻；
+2. 采用“交易台”干练叙事风格：先给核心结论与边际变化，再列数据论据，最后点明受益/受损的 A 股细分方向与风险点；
+3. 语言紧凑清晰，控制在 450 字以内，方便手机端阅读。"""
 
 
 def build_help_card_markdown() -> str:
@@ -54,13 +55,12 @@ def build_help_card_markdown() -> str:
         "• 查看持仓盈亏+做T+最新资讯：`持仓` 或 `排雷`\n"
         "• 移除已清仓股票：`清仓 301536`\n\n"
         "**3️⃣ 全 A 股无死角盈利小市值选股**\n"
-        "• 扫全市场最小 Top 6：`选股`\n"
-        "• 自定义数量（如前10）：`选股 10`\n\n"
-        "**4️⃣ 7×24 重磅财经快讯**\n"
-        "• 查看库内近期重要电报：`快讯`\n"
-        "• 立即抓取并调用大模型定级：`刷新快讯`\n\n"
-        "**5️⃣ AI 投研自由问答（自动挂载实时快讯库）**\n"
-        "• 直接提问，例如：`今天芯片和算力有什么新催化？`"
+        "• 扫全市场最小 Top 6：`选股` *(或 `选股 10`)*\n\n"
+        "**4️⃣ FTS5 双库全文秒搜（深度研报 + 历史电报，0 Token）**\n"
+        "• 搜行业研报/长文/快讯：`搜 小金属` 或 `研报 AI制药` 或 `搜 追风交易台`\n\n"
+        "**5️⃣ 7×24 快讯查阅 & AI 投研自由问答**\n"
+        "• 查近期电报：`快讯` 或 `刷新快讯`\n"
+        "• 直接提问（自动 FTS5 检索深度研报+电报库）：`小金属和创新药明年怎么看？`"
     )
 
 
@@ -253,38 +253,103 @@ def _handle_flash_digest(cfg: Settings, repo: NewsRepository, force_refresh: boo
     )
 
 
+def _handle_fts_search(keyword: str, repo: NewsRepository) -> tuple[str, str, str]:
+    """
+    零 Token 调用本地 SQLite FTS5 双表索引，毫秒级检索匹配的深度长文/券商研报与历史电报快讯。
+    """
+    depth_hits = repo.search_depth_articles_fts(keyword, limit=5)
+    flash_hits = repo.search_flashes_fts(keyword, limit=6)
+
+    if not depth_hits and not flash_hits:
+        return (
+            f"🔍 全文检索：{keyword}（暂无命中）",
+            "blue",
+            f"本地 `FTS5` 知识库中暂未找到与 **`{keyword}`** 相关的深度研报或电报快讯。",
+        )
+
+    sections: list[str] = []
+    if depth_hits:
+        d_lines = [f"📚 **命中深度研报 / 长文（Top {len(depth_hits)}）**："]
+        for i, d in enumerate(depth_hits, 1):
+            desk_tag = "👑`追风/外资` " if d["is_trading_desk"] else ""
+            links = f"[网页原文]({d['url']})"
+            if d.get("pdf_url"):
+                links += f" · [📄PDF研报]({d['pdf_url']})"
+            excerpt = d["content"].replace("\n", " ")[:110] + "..."
+            d_lines.append(
+                f"**{i}. {desk_tag}{d['title']}**\n"
+                f"• `{d['published_at'][:16]}` ｜ {d['source_name']}（{d['author_or_org']}，{d['char_count']}字）｜ {links}\n"
+                f"• *摘要：{excerpt}*"
+            )
+        sections.append("\n".join(d_lines))
+
+    if flash_hits:
+        f_lines = [f"⚡ **命中 7×24 历史电报（Top {len(flash_hits)}）**："]
+        for f in flash_hits:
+            lvl = f" `[{f['importance']}级]`" if f.get("importance") in ("S", "A", "B") else ""
+            url_part = f" [原文]({f['url']})" if f.get("url") else ""
+            f_lines.append(f"• `{f['published_at'][5:16]}`{lvl} **{f['title']}** ({f['source_name']}){url_part}")
+        sections.append("\n".join(f_lines))
+
+    return f"🔍 FTS5 全文秒搜：{keyword}", "indigo", "\n\n---\n\n".join(sections)
+
+
 def _handle_free_qa(question: str, cfg: Settings, repo: NewsRepository) -> tuple[str, str, str]:
-    """结合本地 SQLite 实时财经快讯上下文，调用 DeepSeek 回答用户的自然语言投研提问。"""
+    """
+    结合本地 SQLite FTS5 双库（深度长文研报库 + 7×24 历史电报库）BM25 精准召回与最新实时快讯兜底，
+    调用 DeepSeek 回答用户的自然语言投研提问。
+    """
     if not cfg.llm_api_key or cfg.llm_api_key.startswith("sk-在这里"):
         return (
             "💡 尚未配置大模型密钥",
             "blue",
             "自由问答需要在 `.env` 中配置有效的 `LLM_API_KEY`（如 DeepSeek 密钥）。\n\n"
-            "不过**无需大模型密钥**的量化指令现在已可直接使用：\n"
+            "不过**无需大模型密钥**的量化与全文检索指令现在已可直接使用：\n"
+            "• 发 **`搜 小金属`** 秒搜本地深度研报与历史电报\n"
             "• 发 **`301536`** 查实时做 T 高低点\n"
             "• 发 **`持仓 301536 1000 90.5`** 管理持仓\n"
-            "• 发 **`选股`** 跑全 A 股 3,950 只盈利小市值选股\n"
-            "• 发 **`帮助`** 查看全部指令",
+            "• 发 **`选股`** 跑全 A 股 3,950 只盈利小市值选股",
         )
 
-    recent_news = repo.get_recent_news_context(limit=18)
-    news_ctx_lines = [
-        f"- [{r['published_at']}] ({r['source_name']}) {r['title']}：{r['content'][:160]}"
-        for r in recent_news
+    # 1. 通过 FTS5 BM25 从本地全量深度研报/长文库召回最相关的 3 篇硬核长文
+    matched_depths = repo.search_depth_articles_fts(question, limit=3)
+    # 2. 通过 FTS5 BM25 从本地历史电报库召回最相关的 10 条历史快讯
+    matched_flashes = repo.search_flashes_fts(question, limit=10)
+    # 3. 补充最新 6 条全局快讯兜底（应对“今天市场整体怎么了”这类无特定实体词的宽泛提问）
+    recent_global = repo.get_recent_news_context(limit=6)
+
+    depth_ctx_lines = [
+        f"【深度资料 {idx}】《{d['title']}》({d['source_name']}/{d['author_or_org']}, {d['published_at'][:16]})\n"
+        f"核心正文节选：{d['content'][:950]}"
+        for idx, d in enumerate(matched_depths, 1)
     ]
-    news_block = "\n".join(news_ctx_lines) if news_ctx_lines else "（本地快讯库暂无近期记录）"
+    seen_flash_titles: set[str] = set()
+    flash_ctx_lines: list[str] = []
+    for r in matched_flashes + recent_global:
+        t = r["title"]
+        if t in seen_flash_titles:
+            continue
+        seen_flash_titles.add(t)
+        flash_ctx_lines.append(f"- [{r['published_at']}] ({r['source_name']}) {t}：{r['content'][:180]}")
+        if len(flash_ctx_lines) >= 14:
+            break
+
+    depth_block = "\n\n".join(depth_ctx_lines) if depth_ctx_lines else "（未检索到直接匹配的深度长文/研报）"
+    news_block = "\n".join(flash_ctx_lines) if flash_ctx_lines else "（本地快讯库暂无相关记录）"
     user_prompt = (
-        f"【本地数据库最新实时财经快讯参考】\n{news_block}\n\n"
-        f"【用户提问】\n{question}"
+        f"=== 一、本地 FTS5 召回的深度研报与长文（共 {len(matched_depths)} 篇） ===\n{depth_block}\n\n"
+        f"=== 二、本地 FTS5 召回与最新实时财经电报（共 {len(flash_ctx_lines)} 条） ===\n{news_block}\n\n"
+        f"=== 三、用户提问 ===\n{question}"
     )
 
     llm = LLMClient(cfg)
     answer = llm.chat(
         system_prompt=_QA_SYSTEM_PROMPT,
         user_prompt=user_prompt,
-        temperature=0.4,
+        temperature=0.35,
     )
-    return "🧠 AI 投研助理回复", "wathet", answer
+    footer = f"\n\n---\n*🔎 本次回答已由本地 FTS5 检索引擎关联 `{len(matched_depths)}` 篇深度研报/长文 + `{len(matched_flashes)}` 条相关电报*"
+    return "🧠 AI 投研助理回复（双库 FTS5 增强）", "wathet", answer + footer
 
 
 def process_feishu_command(raw_text: str, chat_id: str, cfg: Settings) -> None:
@@ -361,6 +426,14 @@ def process_feishu_command(raw_text: str, chat_id: str, cfg: Settings) -> None:
             receive_id_type="chat_id",
         )
         title, tpl, body = _handle_smallcap_picks(top_n)
+        notifier.send_card(title, body, header_template=tpl, receive_id=chat_id, receive_id_type="chat_id")
+        return
+
+    # 5.5 FTS5 双库全文秒搜：搜 小金属 / 研报 AI制药
+    m_search = _SEARCH_CMD_RE.match(text)
+    if m_search:
+        kw = m_search.group(1).strip()
+        title, tpl, body = _handle_fts_search(kw, repo)
         notifier.send_card(title, body, header_template=tpl, receive_id=chat_id, receive_id_type="chat_id")
         return
 

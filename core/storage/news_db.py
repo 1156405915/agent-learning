@@ -21,6 +21,84 @@ from typing import Iterator
 # 匹配常见快讯前缀（如“财联社12月24日电，”、“【标题】”）以便生成更稳定的内容去重指纹
 _PREFIX_CLEAN_RE = re.compile(r"^(?:【[^】]{1,60}】\s*)?(?:财联社|同花顺|新浪财经|富途资讯|华尔街见闻)?\d{0,2}月?\d{0,2}日?(?:电|讯)[，,：:\s]*")
 _NON_WORD_RE = re.compile(r"\s+")
+_CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff])")
+_FTS_CLEAN_RE = re.compile(r"[^\u4e00-\u9fffa-zA-Z0-9]+")
+_QUESTION_STOP_RE = re.compile(
+    r"请问|帮我|帮忙|看看|查查|查一下|搜一下|分析一下|分析下|讲讲|说说|最近|近期|今天|昨日|昨天|前天|本周|"
+    r"目前|现在|关于|有关|有哪些|有什么|什么|怎么看|怎么样|如何|为什么|能不能|可以吗|是不是|"
+    r"方面的|相关的|相关|板块|概念股|概念|行业|方向|消息|新闻|动态|情况|最新"
+)
+
+
+def to_fts_tokens(text: str) -> str:
+    """
+    将中英文混合文本转换为兼容 SQLite FTS5 unicode61 位置短语索引的词元序列。
+
+    设计原因（WHY）：
+      SQLite 原生 trigram 分词器无法召回 1~2 字的中文核心词（如“钨”、“芯片”、“茅台”、“高盛”），
+      而引入 jieba 分词会额外消耗约 60MB 容器内存且易切碎新兴金融专有名词。
+      此处将每个汉字切为独立位置词元、连续英文与数字（如 AI、301536、HBM）保持完整词元，
+      配合 FTS5 双引号相邻位置短语匹配（如 `"芯 片"`），既零内存依赖，又对任意字长中文词实现 100% 精准召回与 BM25 排序。
+    """
+    if not text:
+        return ""
+    cleaned = _FTS_CLEAN_RE.sub(" ", text)
+    spaced = _CJK_CHAR_RE.sub(r" \1 ", cleaned)
+    return _NON_WORD_RE.sub(" ", spaced).strip().lower()
+
+
+def extract_fts_query_expr(raw_query: str) -> str:
+    """
+    从用户的关键词或自然语言提问中提取核心实体词，构建安全的 SQLite FTS5 MATCH 布尔短语表达式。
+    例如：“今天芯片和固态电池有什么新消息？” -> '"芯 片" OR "固 态 电 池"'。
+    """
+    q = (raw_query or "").strip()
+    if not q:
+        return ""
+
+    # 先按标点与常见并列连词切分，并剥离口语化提问虚词
+    stripped = _QUESTION_STOP_RE.sub(" ", q)
+    chunks = [
+        c.strip()
+        for c in re.split(r"[，,。！？?；;、/|\s]+|(?:以及|或者|还是|和|与|及|跟)", stripped)
+        if c.strip()
+    ]
+    if not chunks:
+        chunks = [c.strip() for c in re.split(r"[^\u4e00-\u9fffa-zA-Z0-9]+", q) if c.strip()]
+
+    phrases: list[str] = []
+    for ch in chunks:
+        tok = to_fts_tokens(ch)
+        if not tok:
+            continue
+        phrases.append(f'"{tok}"')
+        # 若自然语言切出的连续汉字片段较长（>4个汉字，如“小金属供需定价”），同时补充双字二元滑窗兜底提高召回弹性
+        cjk_only = "".join(re.findall(r"[\u4e00-\u9fff]", ch))
+        if len(cjk_only) > 4:
+            for i in range(0, len(cjk_only) - 1, 2):
+                sub_tok = to_fts_tokens(cjk_only[i : i + 2])
+                if sub_tok:
+                    phrases.append(f'"{sub_tok}"')
+
+    # 去重并限制最大 OR 子句数量，保证毫秒级检索性能
+    unique_phrases = list(dict.fromkeys(phrases))[:16]
+    return " OR ".join(unique_phrases)
+
+
+@dataclass(frozen=True)
+class DepthArticleItem:
+    """标准化后的单篇深度投研长文/券商研报传输对象。"""
+
+    source: str               # 源短标识：em_report / yicai / wscn_depth
+    source_name: str          # 源中文名：东财行业研报 / 第一财经深度 / 华尔街见闻深度
+    category: str             # 行业或频道分类（如 化学制药 / 小金属 / 科技 / 宏观）
+    author_or_org: str        # 券商研究所或作者名称（如 山西证券 / 中邮证券 / 追风交易台）
+    title: str                # 文章或研报完整标题
+    content: str              # 清洗后的完整长文正文
+    url: str                  # 官方网页原文唯一链接（去重主键）
+    pdf_url: str              # 券商原版 PDF 下载链接（非研报为空字符串）
+    published_at: str         # 发布时间（YYYY-MM-DD HH:MM:SS）
+    is_trading_desk: bool = False  # 是否命中《追风交易台》或高盛/大摩/瑞银等外资大行研报拆解
 
 
 @dataclass(frozen=True)
@@ -126,6 +204,44 @@ class NewsRepository:
                     cost_price   REAL NOT NULL DEFAULT 0.0,      -- 单位持仓成本（元），0 表示未填写，不计算盈亏
                     updated_at   TEXT NOT NULL                   -- 最近一次录入或更新持仓的时间
                 );
+
+                -- 深度投研长文库：存储东财券商行业研报、第一财经产业长文与华尔街见闻深度文章完整正文。
+                CREATE TABLE IF NOT EXISTS depth_articles (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url             TEXT NOT NULL UNIQUE,        -- 原文唯一链接，用于每小时增量同步防重
+                    source          TEXT NOT NULL,               -- 来源标识：em_report / yicai / wscn_depth
+                    source_name     TEXT NOT NULL,               -- 来源中文名
+                    category        TEXT NOT NULL DEFAULT '',    -- 细分行业或栏目分类
+                    author_or_org   TEXT NOT NULL DEFAULT '',    -- 券商研究所或作者
+                    title           TEXT NOT NULL,               -- 完整标题
+                    content         TEXT NOT NULL,               -- 完整纯文本正文
+                    pdf_url         TEXT NOT NULL DEFAULT '',    -- 券商研报官方 PDF 原件地址
+                    char_count      INTEGER NOT NULL DEFAULT 0,  -- 正文字数统计
+                    is_trading_desk INTEGER NOT NULL DEFAULT 0,  -- 1 代表命中《追风交易台》或高盛/大摩等外资投行研报精解
+                    published_at    TEXT NOT NULL,               -- 文章发布时间
+                    created_at      TEXT NOT NULL                -- 本地同步入库时间
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_depth_articles_pub
+                    ON depth_articles(published_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_depth_articles_source
+                    ON depth_articles(source, published_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_depth_articles_desk
+                    ON depth_articles(is_trading_desk, published_at DESC);
+
+                -- 电报快讯 FTS5 全文检索虚拟表（rowid 与 news_flashes.id 一一对应）
+                CREATE VIRTUAL TABLE IF NOT EXISTS news_flashes_fts USING fts5(
+                    title_seg,
+                    sectors_seg,
+                    content_seg
+                );
+
+                -- 深度长文 FTS5 全文检索虚拟表（rowid 与 depth_articles.id 一一对应）
+                CREATE VIRTUAL TABLE IF NOT EXISTS depth_articles_fts USING fts5(
+                    title_seg,
+                    meta_seg,
+                    content_seg
+                );
                 """
             )
             # 兼容升级已有旧版 news.db：若缺少 is_vip 字段则自动无损补齐列
@@ -133,6 +249,28 @@ class NewsRepository:
                 conn.execute("ALTER TABLE news_flashes ADD COLUMN is_vip INTEGER NOT NULL DEFAULT 0;")
             except sqlite3.OperationalError:
                 pass
+
+            # 自动回填升级前已存在的历史快讯进 FTS5 索引（幂等差集补齐，3500 条仅需约 0.2 秒）
+            missing_flashes = conn.execute(
+                """
+                SELECT id, title, content, sectors_json, impact_reason
+                FROM news_flashes
+                WHERE id NOT IN (SELECT rowid FROM news_flashes_fts)
+                """
+            ).fetchall()
+            if missing_flashes:
+                conn.executemany(
+                    "INSERT INTO news_flashes_fts(rowid, title_seg, sectors_seg, content_seg) VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            int(r["id"]),
+                            to_fts_tokens(r["title"]),
+                            to_fts_tokens(f"{r['sectors_json']} {r['impact_reason']}"),
+                            to_fts_tokens(r["content"]),
+                        )
+                        for r in missing_flashes
+                    ],
+                )
 
     def insert_new_flashes(self, items: list[FlashNewsItem]) -> list[dict]:
         """
@@ -167,10 +305,15 @@ class NewsRepository:
                         now_str,
                     ),
                 )
-                # rowcount == 1 代表该指纹首次出现并成功落库
+                # rowcount == 1 代表该指纹首次出现并成功落库，同步写入电报 FTS5 全文索引
                 if cur.rowcount == 1 and cur.lastrowid is not None:
+                    new_id = int(cur.lastrowid)
+                    conn.execute(
+                        "INSERT INTO news_flashes_fts(rowid, title_seg, sectors_seg, content_seg) VALUES (?, ?, '', ?)",
+                        (new_id, to_fts_tokens(item.title), to_fts_tokens(item.content)),
+                    )
                     newly_inserted.append({
-                        "id": int(cur.lastrowid),
+                        "id": new_id,
                         "dedup_hash": d_hash,
                         "source": item.source,
                         "source_name": item.source_name,
@@ -242,6 +385,22 @@ class NewsRepository:
                     item_id,
                 ),
             )
+            # 同步将大模型推演出的映射板块与传导逻辑补入电报 FTS5 索引，使按板块名检索也能精准命中
+            row = conn.execute(
+                "SELECT title, content FROM news_flashes WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM news_flashes_fts WHERE rowid = ?", (item_id,))
+                conn.execute(
+                    "INSERT INTO news_flashes_fts(rowid, title_seg, sectors_seg, content_seg) VALUES (?, ?, ?, ?)",
+                    (
+                        item_id,
+                        to_fts_tokens(row["title"]),
+                        to_fts_tokens(f"{' '.join(sectors)} {impact_reason}"),
+                        to_fts_tokens(row["content"]),
+                    ),
+                )
 
     def mark_pushed(self, item_id: int) -> None:
         """记录该条重磅快讯已成功推送飞书，作为后续跨平台近似防重与审计的依据。"""
@@ -360,6 +519,12 @@ class NewsRepository:
             )
             deleted_normal = int(cur_normal.rowcount or 0)
 
+            # 同步清理电报 FTS5 虚拟表中已删除主表记录的残留索引项，避免索引碎片膨胀
+            if deleted_noise > 0 or deleted_normal > 0:
+                conn.execute(
+                    "DELETE FROM news_flashes_fts WHERE rowid NOT IN (SELECT id FROM news_flashes);"
+                )
+
         # 若发生了批量清理或日常凌晨维护，主动触发 TRUNCATE 检查点将 .db-wal 日志归零回收磁盘
         with self._connect() as conn:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -423,3 +588,184 @@ class NewsRepository:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ==================== 深度投研长文入库与双库 FTS5 全文检索 ====================
+
+    def filter_unseen_depth_urls(self, candidate_urls: list[str]) -> set[str]:
+        """
+        批量比对候选文章 URL，仅返回尚未存在于 depth_articles 表中的全新 URL 集合。
+        业务目的：每小时增量同步时跳过已入库文章的详情页抓取请求，提速 5 倍以上并降低源站负载。
+        """
+        clean_urls = [u.strip() for u in candidate_urls if u and u.strip()]
+        if not clean_urls:
+            return set()
+        placeholders = ",".join("?" for _ in clean_urls)
+        with self._connect() as conn:
+            existing = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT url FROM depth_articles WHERE url IN ({placeholders})",
+                    clean_urls,
+                ).fetchall()
+            }
+        return set(clean_urls) - existing
+
+    def insert_depth_articles(self, items: list[DepthArticleItem]) -> list[dict]:
+        """
+        批量幂等写入深度长文/券商研报，并原子级同步建立 depth_articles_fts 全文检索索引。
+        返回本轮实际新增入库的摘要列表。
+        """
+        if not items:
+            return []
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        inserted: list[dict] = []
+
+        with self._connect() as conn:
+            for item in items:
+                clean_url = item.url.strip()
+                clean_title = item.title.strip()
+                clean_content = item.content.strip()
+                if not clean_url or not clean_title or not clean_content:
+                    continue
+
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO depth_articles (
+                        url, source, source_name, category, author_or_org,
+                        title, content, pdf_url, char_count, is_trading_desk,
+                        published_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_url,
+                        item.source,
+                        item.source_name,
+                        item.category.strip(),
+                        item.author_or_org.strip(),
+                        clean_title,
+                        clean_content,
+                        item.pdf_url.strip(),
+                        len(clean_content),
+                        1 if item.is_trading_desk else 0,
+                        item.published_at,
+                        now_str,
+                    ),
+                )
+                if cur.rowcount == 1 and cur.lastrowid is not None:
+                    new_id = int(cur.lastrowid)
+                    meta_txt = f"{item.source_name} {item.category} {item.author_or_org}"
+                    if item.is_trading_desk:
+                        meta_txt += " 追风交易台 外资投行研报"
+                    conn.execute(
+                        "INSERT INTO depth_articles_fts(rowid, title_seg, meta_seg, content_seg) VALUES (?, ?, ?, ?)",
+                        (
+                            new_id,
+                            to_fts_tokens(clean_title),
+                            to_fts_tokens(meta_txt),
+                            to_fts_tokens(clean_content),
+                        ),
+                    )
+                    inserted.append({
+                        "id": new_id,
+                        "source": item.source,
+                        "source_name": item.source_name,
+                        "category": item.category,
+                        "author_or_org": item.author_or_org,
+                        "title": clean_title,
+                        "url": clean_url,
+                        "pdf_url": item.pdf_url,
+                        "char_count": len(clean_content),
+                        "is_trading_desk": item.is_trading_desk,
+                        "published_at": item.published_at,
+                    })
+
+        return inserted
+
+    def get_depth_summary(self) -> dict[str, int]:
+        """统计深度长文库总篇数、追风交易台/外资研报精品篇数及各源分布。"""
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM depth_articles").fetchone()[0]
+            desk = conn.execute(
+                "SELECT COUNT(*) FROM depth_articles WHERE is_trading_desk = 1"
+            ).fetchone()[0]
+            by_src = {
+                r[0]: int(r[1])
+                for r in conn.execute(
+                    "SELECT source_name, COUNT(*) FROM depth_articles GROUP BY source_name"
+                ).fetchall()
+            }
+            return {"total": int(total), "trading_desk": int(desk), **by_src}
+
+    def search_depth_articles_fts(self, query: str, limit: int = 5) -> list[dict]:
+        """
+        使用 SQLite FTS5 + BM25 权重（标题×8、行业机构标签×3、正文×1）毫秒级检索最相关的深度研报与长文。
+        """
+        match_expr = extract_fts_query_expr(query)
+        if not match_expr:
+            return []
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.source_name, d.category, d.author_or_org, d.title,
+                       d.content, d.url, d.pdf_url, d.char_count, d.is_trading_desk,
+                       d.published_at,
+                       bm25(depth_articles_fts, 8.0, 3.0, 1.0) AS rank_score
+                FROM depth_articles_fts
+                JOIN depth_articles d ON d.id = depth_articles_fts.rowid
+                WHERE depth_articles_fts MATCH ?
+                ORDER BY rank_score ASC, d.published_at DESC
+                LIMIT ?
+                """,
+                (match_expr, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def search_flashes_fts(self, query: str, limit: int = 10) -> list[dict]:
+        """
+        使用 SQLite FTS5 + BM25 权重（标题×6、大模型映射板块×5、正文×1）毫秒级检索历史 7×24 电报快讯。
+        自动过滤已被判定为纯盘口噪音（NOISE）的无价值记录。
+        """
+        match_expr = extract_fts_query_expr(query)
+        if not match_expr:
+            return []
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.id, f.source_name, f.title, f.content, f.url, f.published_at,
+                       f.importance, f.sentiment, f.sectors_json, f.impact_reason,
+                       bm25(news_flashes_fts, 6.0, 5.0, 1.0) AS rank_score
+                FROM news_flashes_fts
+                JOIN news_flashes f ON f.id = news_flashes_fts.rowid
+                WHERE news_flashes_fts MATCH ?
+                  AND f.importance != 'NOISE'
+                ORDER BY rank_score ASC, f.published_at DESC
+                LIMIT ?
+                """,
+                (match_expr, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def cleanup_expired_depth_articles(self, keep_days: int = 540) -> int:
+        """
+        清理超过 keep_days（默认 540 天即一年半）的普通深度长文并同步维护 FTS5 索引，
+        命中《追风交易台》或外资大行研报的精品长文（is_trading_desk=1）永久保留。
+        """
+        cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM depth_articles
+                WHERE created_at < ?
+                  AND is_trading_desk = 0
+                """,
+                (cutoff,),
+            )
+            deleted = int(cur.rowcount or 0)
+            if deleted > 0:
+                conn.execute(
+                    "DELETE FROM depth_articles_fts WHERE rowid NOT IN (SELECT id FROM depth_articles);"
+                )
+        return deleted
