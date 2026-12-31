@@ -287,9 +287,10 @@ class AssistantToolkit:
                 res = self._tool_kb_status()
             else:
                 res = {"error": f"未知工具名称: {tool_name}"}
-        except Exception as exc:
-            logger.warning("工具 %s 执行异常: %s", tool_name, exc)
-            res = {"error": str(exc)}
+        except (Exception, SystemExit) as exc:
+            # 额外捕获 SystemExit：防止 AKShare 等第三方抓取库在反爬失败时直接调用 exit() 杀死 Agent 线程池
+            logger.warning("工具 %s 执行异常或被底层库中断: %s", tool_name, exc)
+            res = {"error": f"工具执行异常: {exc}"}
 
         return json.dumps(res, ensure_ascii=False)
 
@@ -589,25 +590,31 @@ class AssistantToolkit:
         }
 
     def _tool_mainline_screener(self, concept_keyword: str) -> dict:
-        import akshare as ak
+        import pandas as pd
         from quant.mainline_screener import (
             fetch_pool_with_fallback,
             get_recent_trade_date_str,
+            safe_fetch_ljqs_ths,
+            safe_fetch_ths_industry_summary,
             screen_mainline_sectors,
             screen_sector_core_stocks,
             screen_sina_concept_stocks,
         )
 
         trade_dt = get_recent_trade_date_str()
-        ths_ind = ak.stock_board_industry_summary_ths()
+        ths_ind = safe_fetch_ths_industry_summary()
         zt_df = fetch_pool_with_fallback("stock_zt_pool_em", trade_dt)
         prev_zt_df = fetch_pool_with_fallback("stock_zt_pool_previous_em", trade_dt)
         strong_df = fetch_pool_with_fallback("stock_zt_pool_strong_em", trade_dt)
-        ljqs_df = ak.stock_rank_ljqs_ths()
+        ljqs_df = safe_fetch_ljqs_ths()
         zt_codes = set(zt_df["代码"].astype(str).str.zfill(6)) if not zt_df.empty else set()
 
         if concept_keyword:
-            matched_ths = ths_ind[ths_ind["板块"].astype(str).str.contains(concept_keyword, na=False)]
+            matched_ths = (
+                ths_ind[ths_ind["板块"].astype(str).str.contains(concept_keyword, na=False)]
+                if not ths_ind.empty
+                else pd.DataFrame()
+            )
             ths_names = matched_ths["板块"].astype(str).tolist()[:3]
             ths_picks = screen_sector_core_stocks(ths_names, ljqs_df, strong_df, prev_zt_df, zt_codes) if ths_names else {}
             sina_picks = screen_sina_concept_stocks(keyword=concept_keyword, top_concepts=2)
@@ -617,9 +624,15 @@ class AssistantToolkit:
                 "concept_picks": sina_picks,
             }
 
-        top_sec_df = screen_mainline_sectors(ths_ind, zt_df, prev_zt_df, strong_df)
+        top_sec_df = screen_mainline_sectors(ths_ind, zt_df, prev_zt_df, strong_df) if not ths_ind.empty else pd.DataFrame()
         if top_sec_df.empty:
-            return {"mode": "全市场主线扫描", "top_sectors": [], "message": "今日全市场暂无满足大容量+主力净流入的持续主线板块，建议观望。"}
+            sina_fallback = screen_sina_concept_stocks(keyword="", top_concepts=3)
+            return {
+                "mode": "全市场主线扫描（新浪领涨概念兜底）",
+                "top_sectors": [],
+                "concept_picks": sina_fallback,
+                "message": "同花顺大容量主线门槛今日暂未命中，已返回新浪实时领涨大容量概念核心股。",
+            }
 
         top_names = top_sec_df["板块"].astype(str).tolist()
         picks_map = screen_sector_core_stocks(top_names, ljqs_df, strong_df, prev_zt_df, zt_codes)

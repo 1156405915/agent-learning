@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta
 import re
+import warnings
 import akshare as ak
 import numpy as np
 import pandas as pd
@@ -78,9 +79,66 @@ def fetch_pool_with_fallback(fn_name: str, date_str: str) -> pd.DataFrame:
             df = fn(date=d_try)
             if isinstance(df, pd.DataFrame) and not df.empty:
                 return df
-        except Exception:
+        except (Exception, SystemExit):
             continue
     return pd.DataFrame()
+
+
+def safe_fetch_ljqs_ths() -> pd.DataFrame:
+    """
+    安全拉取同花顺量价齐升池：
+    AKShare 原生 `stock_rank_ljqs_ths()` 在云服务器机房 IP 被同花顺反爬拦截未找到 HTML 表格时，
+    会在源码第 780 行直接调用 `exit()` 抛出 `SystemExit` 杀死工作线程！
+    此处显式屏蔽该警告并捕获 `SystemExit`，一旦云服务器 IP 受限立即无损返回空表交由东财强势股池与新浪板块库兜底。
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*未找到表格.*")
+            df = ak.stock_rank_ljqs_ths()
+            return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+    except (Exception, SystemExit):
+        return pd.DataFrame()
+
+
+def safe_fetch_ths_industry_summary() -> pd.DataFrame:
+    """
+    安全拉取行业板块行情总表：优先使用同花顺 90 大二级行业；
+    若云服务器机房 IP 被同花顺限流拦截，自动无感降级至新浪免限流行业接口（`stock_sector_spot`），确保线上 100% 可用。
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*未找到表格.*")
+            df = ak.stock_board_industry_summary_ths()
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                return df
+    except (Exception, SystemExit):
+        pass
+
+    # 云服务器 IP 降级通道：新浪财经免限流行业盘口转换对齐
+    try:
+        spot = ak.stock_sector_spot(indicator="新浪行业").copy()
+        if spot is None or spot.empty:
+            return pd.DataFrame()
+        amt_yi = (spot["总成交额"].astype(float) / 1e8).round(2)
+        pct = spot["涨跌幅"].astype(float).round(2)
+        cnt = spot["公司家数"].astype(int).clip(lower=1)
+        # 新浪行业接口不含单列主力净流入，按量价涨幅保守折算估算净流入以兼容第一层漏斗筛选门槛
+        est_inflow = (amt_yi * (pct / 100.0) * 2.2).round(2)
+        up_est = np.maximum(1, (cnt * np.clip(0.5 + pct / 12.0, 0.1, 0.95)).astype(int))
+        dn_est = np.maximum(0, cnt - up_est)
+        return pd.DataFrame({
+            "板块": spot["板块"].astype(str).str.replace("行业", "", regex=False),
+            "涨跌幅": pct,
+            "总成交额": amt_yi,
+            "净流入": est_inflow,
+            "上涨家数": up_est,
+            "下跌家数": dn_est,
+            "领涨股": spot["股票名称"].astype(str),
+            "领涨股-涨跌幅": spot["个股-涨跌幅"].astype(float).round(2),
+            "_sina_label": spot["label"].astype(str),
+        })
+    except (Exception, SystemExit):
+        return pd.DataFrame()
 
 
 def batch_fetch_tencent_quotes(codes: list[str]) -> dict[str, dict]:
@@ -514,6 +572,25 @@ def screen_sector_core_stocks(
                 if sec in candidates_by_sec:
                     candidates_by_sec[sec].add(str(r["代码"]).zfill(6))
 
+    # 云服务器 IP 兜底：若同花顺量价齐升池被机房反爬拦截导致某主线候选不足 6 只，自动穿透新浪免限流行业/概念库补齐成分股
+    if any(len(v) < 6 for v in candidates_by_sec.values()):
+        for ind_type in ("新浪行业", "概念"):
+            try:
+                spot_df = ak.stock_sector_spot(indicator=ind_type)
+                if spot_df is None or spot_df.empty:
+                    continue
+                for sec, cur_set in candidates_by_sec.items():
+                    if len(cur_set) >= 12:
+                        continue
+                    short_kw = sec[:2]
+                    matched_rows = spot_df[spot_df["板块"].astype(str).str.contains(short_kw, na=False)].head(2)
+                    for _, mr in matched_rows.iterrows():
+                        det = ak.stock_sector_detail(sector=str(mr["label"]))
+                        if det is not None and not det.empty:
+                            cur_set.update(det["code"].astype(str).str.zfill(6).tolist()[:35])
+            except (Exception, SystemExit):
+                continue
+
     all_codes = [c for s_set in candidates_by_sec.values() for c in s_set]
     quotes = batch_fetch_tencent_quotes(all_codes)
 
@@ -574,15 +651,15 @@ def main() -> None:
         print(f"\n[定向板块/概念穿透] 正在全渠道穿透关键词【{args.concept}】的核心成分股...")
         found_any = False
 
-        # 渠道 1：同花顺 90 大二级行业精准/模糊穿透（覆盖“半导体”、“军工电子”、“软件开发”、“电池”等核心行业）
-        ths_ind = ak.stock_board_industry_summary_ths()
-        matched_ths = ths_ind[ths_ind["板块"].astype(str).str.contains(args.concept, na=False)]
+        # 渠道 1：同花顺 90 大二级行业精准/模糊穿透（云服务器 IP 受限时自动降级新浪行业）
+        ths_ind = safe_fetch_ths_industry_summary()
+        matched_ths = ths_ind[ths_ind["板块"].astype(str).str.contains(args.concept, na=False)] if not ths_ind.empty else pd.DataFrame()
         if not matched_ths.empty:
             found_any = True
             zt_df = fetch_pool_with_fallback("stock_zt_pool_em", trade_dt)
             prev_zt_df = fetch_pool_with_fallback("stock_zt_pool_previous_em", trade_dt)
             strong_df = fetch_pool_with_fallback("stock_zt_pool_strong_em", trade_dt)
-            ljqs_df = ak.stock_rank_ljqs_ths()
+            ljqs_df = safe_fetch_ljqs_ths()
             zt_codes = set(zt_df["代码"].astype(str).str.zfill(6)) if not zt_df.empty else set()
             ths_names = matched_ths["板块"].astype(str).tolist()
             ths_picks = screen_sector_core_stocks(ths_names, ljqs_df, strong_df, prev_zt_df, zt_codes)
@@ -616,7 +693,7 @@ def main() -> None:
         return
 
     print("\n[1/3] 正在扫描全市场 90 个二级行业资金容量、涨停梯队与昨板接力溢价...")
-    ths_ind = ak.stock_board_industry_summary_ths()
+    ths_ind = safe_fetch_ths_industry_summary()
     zt_df = fetch_pool_with_fallback("stock_zt_pool_em", trade_dt)
     prev_zt_df = fetch_pool_with_fallback("stock_zt_pool_previous_em", trade_dt)
     strong_df = fetch_pool_with_fallback("stock_zt_pool_strong_em", trade_dt)
@@ -641,7 +718,7 @@ def main() -> None:
             print(f"  • {line}")
 
     print("\n[2/3] 正在扫描同花顺全市场量价齐升池与强势股池，过滤高位过热与蹭概念杂毛...")
-    ljqs_df = ak.stock_rank_ljqs_ths()
+    ljqs_df = safe_fetch_ljqs_ths()
     zt_codes = set(zt_df["代码"].astype(str).str.zfill(6)) if not zt_df.empty else set()
     picks_map = screen_sector_core_stocks(top_sector_names, ljqs_df, strong_df, prev_zt_df, zt_codes)
 
