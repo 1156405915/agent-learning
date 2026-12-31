@@ -49,6 +49,9 @@ class Settings:
     llm_api_key: str
     llm_base_url: str
     llm_model: str
+    fast_llm_api_key: str
+    fast_llm_base_url: str
+    fast_llm_model: str
     embedding_api_key: str
     embedding_base_url: str
     embedding_model: str
@@ -80,6 +83,20 @@ class Settings:
         if not raw_emb_key and "siliconflow" in llm_base_url.lower():
             raw_emb_key = llm_api_key
 
+        raw_emb_base = os.getenv(
+            "EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1"
+        ).rstrip("/")
+        # 高频免费门卫小模型（默认复用硅基流动密钥调用免费的 Qwen/Qwen3.5-4B，若未配硅基流动密钥则回退主 LLM）
+        fast_key = os.getenv("FAST_LLM_API_KEY", "").strip() or raw_emb_key or llm_api_key
+        fast_base = (
+            os.getenv("FAST_LLM_BASE_URL", "").strip().rstrip("/")
+            or (raw_emb_base if raw_emb_key else llm_base_url)
+        )
+        fast_model = os.getenv(
+            "FAST_LLM_MODEL",
+            "Qwen/Qwen3.5-4B" if raw_emb_key else os.getenv("LLM_MODEL", "deepseek-chat"),
+        ).strip()
+
         return cls(
             timezone=os.getenv("TZ", "Asia/Shanghai"),
             rsshub_base_url=os.getenv("RSSHUB_BASE_URL", "http://127.0.0.1:1200").rstrip("/"),
@@ -87,10 +104,11 @@ class Settings:
             llm_api_key=llm_api_key,
             llm_base_url=llm_base_url,
             llm_model=os.getenv("LLM_MODEL", "deepseek-chat").strip(),
+            fast_llm_api_key=fast_key,
+            fast_llm_base_url=fast_base,
+            fast_llm_model=fast_model,
             embedding_api_key=raw_emb_key,
-            embedding_base_url=os.getenv(
-                "EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1"
-            ).rstrip("/"),
+            embedding_base_url=raw_emb_base,
             embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip(),
             feishu_app_id=os.getenv("FEISHU_APP_ID", "").strip(),
             feishu_app_secret=os.getenv("FEISHU_APP_SECRET", "").strip(),

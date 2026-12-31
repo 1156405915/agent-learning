@@ -30,8 +30,8 @@ flowchart TB
 
     subgraph Core["core/ 公共基础设施与 Hybrid RAG 检索引擎"]
       EMB["core/embedding.py<br/>研报段落切片 + BAAI/bge-m3 向量化 (float16 L2归一化)"]
-      HYB["Hybrid RAG 混合检索 (news_db.py)<br/>NumPy 分块矩阵余弦检索 (主) + FTS5 精确代码 (辅) -> 加权 RRF"]
-      LLM["core/llm.py<br/>DeepSeek Chat / JSON Batch 客户端"]
+      HYB["纯向量原文检索引擎 (news_db.py)<br/>BAAI/bge-m3 流式矩阵余弦检索 + SQL 代码直查 + 同题多样性去重"]
+      LLM["core/llm.py 双槽位路由<br/>免费门卫 Qwen/Qwen3.5-4B ➔ 终审&深研 DeepSeek"]
       FS["core/notify/feishu.py<br/>飞书彩色交互卡片通知器"]
     end
 
@@ -43,13 +43,13 @@ flowchart TB
   end
 
   subgraph Storage["宿主机持久化目录 ./data (唯一读写挂载点)"]
-    DB[("SQLite WAL: data/news.db<br/>• news_flashes + news_flash_vectors + _fts<br/>• depth_articles + depth_article_vectors + _fts<br/>• portfolio_holdings (个人持仓)")]
+    DB[("SQLite WAL: data/news.db (零 FTS5 冗余)<br/>• news_flashes + news_flash_vectors (纯净原文+前置向量)<br/>• depth_articles + depth_article_vectors (纯净研报+段落向量)<br/>• portfolio_holdings (个人持仓)")]
     QCACHE["data/quant_cache/<br/>财报排雷与概念缓存"]
   end
 
-  subgraph CloudAI["云端推理与交互终端"]
-    API_EMB["硅基流动 Embedding API<br/>BAAI/bge-m3 (1024维免费)"]
-    API_LLM["DeepSeek API<br/>deepseek-chat"]
+  subgraph CloudAI["云端分层推理与交互终端"]
+    API_EMB["硅基流动免费推理层<br/>BAAI/bge-m3 (向量) + Qwen/Qwen3.5-4B (门卫初筛)"]
+    API_LLM["DeepSeek 旗舰深研层<br/>deepseek-chat (重磅终审 & 飞书深研问答)"]
     FEISHU["飞书客户端 (手机 / PC)<br/>实时重磅红橙卡片 & 双向对话"]
   end
 
@@ -75,13 +75,12 @@ flowchart TB
 
 ## 二、五大核心架构设计决策（Why）
 
-### 1. 为什么采用 `SQLite (float16) + NumPy + FTS5` 构建 Hybrid RAG，而不部署 Milvus / Qdrant？
-* **资源账本对比**：独立部署 Milvus 或 Qdrant 至少常驻占用 `1GB ~ 2GB` 内存；而在现有的 `SQLite` 中存储 L2 归一化后的 `1024` 维 `float16` 向量，单条向量仅占 **`2 KB`**——**3 万条研报段落切片 + 高价值电报总计仅占约 `58 MB` 硬盘**，容器常驻额外内存为 **`0 MB`**。
-* **毫秒级流式矩阵检索**：检索时通过 `NumPy` 按 `4096` 行分块流式读取并计算矩阵内积（`mat @ query_vec`），峰值瞬时内存严格封顶在 **`< 25 MB`**，3 万条向量检索耗时 **`< 10 毫秒`**。
-* **为什么必须是「AI 向量为主 + FTS5 为辅」的混合检索（Weighted RRF）？**
-  * **纯 FTS5 字面检索的缺陷**：用户口语化提问（如 `版块 消费呢`、`大家不敢花钱利好什么`）与正式券商研报（写的是 `食品饮料`、`社零数据`、`内需提振`）字面完全不同，纯关键词搜索会出现 `0` 命中，靠人工维护同义词表也无法穷举；
-  * **纯向量检索的短板**：稠密向量对 6 位数字股票代码（如 `301536`）或特定芯片型号（如 `HBM3e`）容易产生语义模糊；
-  * **加权 RRF 融合**：主路（权重 `1.0`）使用硅基流动免费的 **`BAAI/bge-m3`** 理解任意自然语言提问并精确定位长研报中得分最高的核心段落切片（`matched_chunk`）；辅路（权重 `0.45`）仅在命中精确代码/专有名词时予以提权兜底，彻底兼顾语义泛化与代码精确度。
+### 1. 为什么遵循「原始事实至上（Raw Data First）+ 彻底移除 FTS5 + 纯向量前置」？
+* **底表零过度修饰（Single Source of Truth）**：数据库只存 **100% 未经篡改的一手原始标题、正文、PDF 链接与 `BAAI/bge-m3` 原始向量**，不在入库时用小模型打满有损压缩的二手标签，确保源数据永久保值；策略与问答全部在用时**按需反向调取一手原文**。
+* **移除 FTS5 冗余表瘦身 35%+**：彻底删除 `news_flashes_fts` 与 `depth_articles_fts` 两张单字分词虚拟表。语义检索 100% 由 `1024` 维 `float16` 向量接管（3 万条仅占 `~58 MB`，`NumPy` 分块内积峰值内存 `< 25 MB`、耗时 `< 10ms`）；遇到 `301536`、`HBM3e` 等精确代码直接用毫秒级原生 SQL `INSTR` 置顶补充。
+* **向量前置跨源/跨语言同事件去重 + 大小模型分层门卫**：
+  * **前置语义去重**：新电报剔除一句话盘口流水账后，第一步先算 `BAAI/bge-m3` 向量并与近 8 小时向量库做余弦比对（带股票代码/公告主体防误杀校验），跨平台换词改写或中英编译同一事件当场识别折叠；
+  * **免费门卫 + 旗舰终审**：硅基流动免费 **`Qwen/Qwen3.5-4B`** 先将 90%+ 的日常 `B/NOISE` 零成本过滤归档；仅被初判为疑似 `S/A` 级的寥寥数条重磅候选，才唤醒 **`DeepSeek`** 二次终审把关后再推飞书，日常 API 成本近乎归零且飞书零误报。
 
 ### 2. “快慢双库”情报协同架构
 * **快流（`telegraph_monitor`，每 5 分钟）**：原生直连财联社、华尔街见闻、同花顺、富途四大快讯流（100% 补齐官方详情页 URL 与源站编辑标红 `is_vip` 标记）。经「SHA1 指纹去重 -> 本地零成本黑白名单与 Bigram 跨平台查重 -> DeepSeek 批量定级推演板块」三级漏斗后，仅 `S/A` 级推送飞书，并对所有非噪音电报自动生成包含【受影响板块+传导逻辑】的语义向量。

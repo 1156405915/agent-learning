@@ -155,57 +155,96 @@ def scan_local_news_catalyst(
 
     score = 0
     hits: list[str] = []
-    try:
-        conn = sqlite3.connect(str(target_db), timeout=3.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                """
-                SELECT title, content, importance, sentiment, sectors_json, published_at
-                FROM news_flashes
-                WHERE published_at >= ? AND published_at <= ?
-                  AND filter_status != 'RULE_SKIPPED'
-                  AND importance != 'NOISE'
-                ORDER BY published_at DESC
-                LIMIT 250
-                """,
-                (start_s, end_s),
-            ).fetchall()
-            for r in rows:
-                blob = f"{r['title']} {r['content']} {r['sectors_json']}"
-                if any(kw in blob for kw in keywords):
-                    lvl = r["importance"] or "B"
-                    sent = r["sentiment"] or "NEUTRAL"
-                    weight = 2 if lvl == "S" else (1 if lvl == "A" else 0)
-                    if sent == "BULL":
-                        score += max(1, weight)
-                    elif sent == "BEAR":
-                        score -= max(1, weight)
-                    if len(hits) < 2:
-                        tag = f"[{lvl}/{sent}]" if lvl in ("S", "A") else ""
-                        hits.append(f"{tag}{r['title'][:28]}")
+    used_vector = False
 
-            # 同步检查近 36h 是否有直接命中该主题的券商行业研报或追风交易台长文
-            d_rows = conn.execute(
-                """
-                SELECT title, category, author_or_org
-                FROM depth_articles
-                WHERE published_at >= ? AND published_at <= ?
-                ORDER BY published_at DESC
-                LIMIT 80
-                """,
-                (start_s, end_s),
-            ).fetchall()
-            for dr in d_rows:
-                d_blob = f"{dr['title']} {dr['category']}"
-                if any(kw in d_blob for kw in keywords):
-                    score += 1
+    # 实时查询（ref_dt_str is None）时：按需通过 BAAI/bge-m3 向量库反向检索近 36h 与该标的语义关联的一手原始电报与研报
+    if ref_dt_str is None:
+        try:
+            from core.config import Settings
+            from core.embedding import EmbeddingClient
+            from core.storage.news_db import NewsRepository
+
+            cfg = Settings.from_env()
+            emb = EmbeddingClient(cfg)
+            if emb.is_configured():
+                repo = NewsRepository(target_db)
+                vec_res = repo.search_knowledge(
+                    f"{code} {clean_name}",
+                    emb,
+                    depth_limit=1,
+                    flash_limit=2,
+                    min_sim_score=0.48,
+                    since_hours=36,
+                )
+                used_vector = True
+                for f in vec_res["flashes"]:
+                    lvl = f.get("importance") or "B"
+                    sent = f.get("sentiment") or "NEUTRAL"
+                    w = 2 if lvl == "S" else (1 if lvl == "A" else 0)
+                    if sent == "BULL":
+                        score += max(1, w)
+                    elif sent == "BEAR":
+                        score -= max(1, w)
                     if len(hits) < 2:
-                        hits.append(f"[研报/{dr['author_or_org']}]{dr['title'][:24]}")
-        finally:
-            conn.close()
-    except Exception:
-        return default_res
+                        tag = f"[{lvl}]" if lvl in ("S", "A") else ""
+                        hits.append(f"{tag}{f['title'][:26]}")
+                for d in vec_res["depths"]:
+                    if len(hits) < 2:
+                        hits.append(f"[研报/{d['author_or_org']}]{d['title'][:24]}")
+        except Exception:
+            used_vector = False
+
+    if not used_vector:
+        try:
+            conn = sqlite3.connect(str(target_db), timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT title, content, importance, sentiment, sectors_json, published_at
+                    FROM news_flashes
+                    WHERE published_at >= ? AND published_at <= ?
+                      AND filter_status != 'RULE_SKIPPED'
+                      AND importance != 'NOISE'
+                    ORDER BY published_at DESC
+                    LIMIT 250
+                    """,
+                    (start_s, end_s),
+                ).fetchall()
+                for r in rows:
+                    blob = f"{r['title']} {r['content']} {r['sectors_json']}"
+                    if any(kw in blob for kw in keywords):
+                        lvl = r["importance"] or "B"
+                        sent = r["sentiment"] or "NEUTRAL"
+                        weight = 2 if lvl == "S" else (1 if lvl == "A" else 0)
+                        if sent == "BULL":
+                            score += max(1, weight)
+                        elif sent == "BEAR":
+                            score -= max(1, weight)
+                        if len(hits) < 2:
+                            tag = f"[{lvl}/{sent}]" if lvl in ("S", "A") else ""
+                            hits.append(f"{tag}{r['title'][:28]}")
+
+                d_rows = conn.execute(
+                    """
+                    SELECT title, category, author_or_org
+                    FROM depth_articles
+                    WHERE published_at >= ? AND published_at <= ?
+                    ORDER BY published_at DESC
+                    LIMIT 80
+                    """,
+                    (start_s, end_s),
+                ).fetchall()
+                for dr in d_rows:
+                    d_blob = f"{dr['title']} {dr['category']}"
+                    if any(kw in d_blob for kw in keywords):
+                        score += 1
+                        if len(hits) < 2:
+                            hits.append(f"[研报/{dr['author_or_org']}]{dr['title'][:24]}")
+            finally:
+                conn.close()
+        except Exception:
+            return default_res
 
     if score >= 2:
         return {

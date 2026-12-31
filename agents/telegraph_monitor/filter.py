@@ -1,22 +1,40 @@
 """
-本地零 Token 快讯初筛与跨平台近似去重漏斗。
-职责：
-  1. 拦截多平台复读同一事件的近似重复电报（字符 Bigram Jaccard 相似度检测）；
-  2. 秒杀盘中涨跌播报、常规逆回购、收评流水账等无投研价值的盘口噪音；
-  3. 仅放行具备宏观政策、产业催化、技术突破、贸易摩擦或重大订单信号的高潜快讯进入大模型终审。
+7×24 快讯极简盘口噪音过滤与【向量前置（Vector-First）】跨平台/跨语言同事件去重模块。
+
+设计原则（Raw Data First & Vector-First）：
+  1. 仅用极简确定性黑名单剔除毫无信息增量的“盘中涨跌播报/常规等利率逆回购”流水账，
+     不再使用死板的白名单关键词阉割新闻（避免漏掉新兴题材与黑天鹅）；
+  2. 通过初筛的原始快讯第一时间批量编码 `BAAI/bge-m3` 多语种语义向量，与近 8 小时向量库做余弦内积，
+     精准折叠“不同平台换词改写 / 中英编译同一事件”的重复稿；
+  3. 内置【股票代码 & 公告主体防误杀护栏】，防止“A公司净利增45%”与“B公司净利增48%”因句式高度雷同被误判为同一新闻；
+  4. 若向量接口偶发超时不可用，自动无感退回本地字符 Bigram 字面查重，确保突发监控 0 单点故障。
 """
 
 from __future__ import annotations
 
 import re
+import numpy as np
 
-# 去除报头、日期和标点符号，提取纯语义文本用于计算跨平台相似度
+from core.config import get_logger
+from core.embedding import EmbeddingClient, build_flash_embed_text
+from core.storage.news_db import NewsRepository
+
+logger = get_logger("agents.telegraph_monitor.filter")
+
 _STRIP_HEADER_RE = re.compile(
-    r"【[^】]{1,50}】|(?:财联社|同花顺|富途资讯|新浪财经|华尔街见闻)\d{0,2}月?\d{0,2}日?(?:电|讯)"
+    r"【[^】]{1,50}】|(?:财联社|同花顺|富途资讯|新浪财经|华尔街见闻)\d{0,2}月?\d{0,2}日?(?:电|讯)[，,：:\s]*"
 )
 _PUNCT_SPACE_RE = re.compile(r"[^\u4e00-\u9fa5a-zA-Z0-9]+")
+# 匹配明确 6 位 A 股证券代码
+_STOCK_CODE_RE = re.compile(r"(?<!\d)(?:00\d{4}|30\d{4}|60\d{4}|68\d{4})(?!\d)")
+# 匹配典型个股公告前缀主体（如“星宸科技：...”、“【天赐材料：...”），排除常见部委/媒体通用词
+_COMPANY_SUBJECT_RE = re.compile(r"^(?:【)?([\u4e00-\u9fa5A-Za-z]{2,8})(?:】)?[：:]")
+_GENERIC_SPEAKERS: set[str] = {
+    "财联社", "同花顺", "华尔街见闻", "富途资讯", "央行", "证监会", "商务部", "工信部", "发改委",
+    "财政部", "外交部", "国务院", "美联储", "知情人士", "消息人士", "机构", "专家", "记者",
+}
 
-# 盘口流水账与日常例行噪音特征词（命中且无特大政策词时直接本地拦截，不浪费大模型 Token）
+# 纯盘口价格流水账特征词（无基本面/事件增量，直接静默拦截，不调向量也不调大模型）
 NOISE_PATTERNS: tuple[str, ...] = (
     "盘中异动",
     "盘初冲高",
@@ -61,27 +79,66 @@ NOISE_PATTERNS: tuple[str, ...] = (
     "互动易",
 )
 
-# 高价值宏观政策、贸易摩擦、产业供需突变与核心科技赛道信号词库
-HIGH_VALUE_KEYWORDS: tuple[str, ...] = (
-    # 1. 宏观、央行、部委重磅政策与国际博弈
-    "国务院", "国常会", "政治局", "央行", "人民银行", "降准", "降息", "LPR", "特别国债",
-    "证监会", "发改委", "工信部", "财政部", "商务部", "科技部", "国资委", "金融监管总局",
-    "美联储", "鲍威尔", "非农", "CPI", "关税", "出口管制", "制裁", "实体清单", "反制", "反倾销",
-    "指导意见", "行动方案", "专项债", "平准基金", "印花税",
-    # 2. 产业强烈供需与业绩催化信号
-    "涨价", "上调报价", "提价", "停产", "减产", "爆炸", "事故", "断供", "缺货", "满产",
-    "重大合同", "中标", "战略合作", "并购", "重组", "借壳", "突破", "首台", "首款", "量产",
-    "获批", "临床", "翻倍", "暴增",
-    # 3. A 股高弹性核心主线赛道
-    "芯片", "半导体", "光刻", "先进封装", "HBM", "存储芯片", "算力", "智算中心", "液冷",
-    "人工智能", "大模型", "AI", "智能体", "DeepSeek", "英伟达", "华为", "昇腾", "鸿蒙",
-    "机器人", "具身智能", "低空经济", "飞行汽车", "商业航天", "卫星互联网", "量子",
-    "固态电池", "自动驾驶", "无人驾驶", "脑机接口", "可控核聚变", "深海科技", "创新药",
-)
+
+def is_obvious_market_noise(title: str, content: str, *, is_vip: bool = False) -> tuple[bool, str]:
+    """
+    判断快讯是否属于纯盘口价格播报或每日例行噪音。
+    返回 `(是否为噪音应跳过, 原因)`。
+    """
+    full_text = f"{title} {content}"
+
+    if "逆回购操作" in full_text and ("保持不变" in full_text or "与上期持平" in full_text):
+        return True, "央行常规等利率逆回购例行播报"
+
+    for noise_kw in NOISE_PATTERNS:
+        if noise_kw in full_text:
+            return True, f"命中盘口流水账过滤词:{noise_kw}"
+
+    if not is_vip and len(content.strip()) < 18:
+        return True, "正文过短碎片消息"
+
+    return False, ""
+
+
+def extract_subject_signatures(title: str, content: str) -> tuple[set[str], str]:
+    """
+    提取快讯中明确出现的 6 位股票代码集合与句首公司公告主体名，用于高向量相似度下的防误杀校验。
+    """
+    full = f"{title} {content}"
+    codes = set(_STOCK_CODE_RE.findall(full))
+
+    clean_head = _STRIP_HEADER_RE.sub("", title.strip() or content.strip()).strip()
+    subj = ""
+    m = _COMPANY_SUBJECT_RE.match(clean_head)
+    if m:
+        cand = m.group(1).strip()
+        if cand not in _GENERIC_SPEAKERS:
+            subj = cand
+    return codes, subj
+
+
+def has_conflicting_subject(
+    title_a: str,
+    content_a: str,
+    title_b: str,
+    content_b: str,
+) -> bool:
+    """
+    判断两条语义句式高度相似的快讯是否其实在讲【两家不同的公司/股票代码】。
+    例如：“星宸科技：前三季度净利增45%” vs “瑞芯微：前三季度净利增48%” -> 返回 True（主体冲突，绝不误判为重复）。
+    """
+    codes_a, subj_a = extract_subject_signatures(title_a, content_a)
+    codes_b, subj_b = extract_subject_signatures(title_b, content_b)
+
+    if codes_a and codes_b and codes_a.isdisjoint(codes_b):
+        return True
+    if subj_a and subj_b and subj_a != subj_b and (subj_a not in subj_b) and (subj_b not in subj_a):
+        return True
+    return False
 
 
 def _to_char_bigrams(text: str) -> set[str]:
-    """将文本清洗后切分为字符二元组集合（2-gram），无需重型分词依赖即可精准捕捉中文事件重合度。"""
+    """将文本切分为字符二元组集合（仅在向量 API 离线时作为降级防重兜底）。"""
     cleaned = _STRIP_HEADER_RE.sub("", text)
     cleaned = _PUNCT_SPACE_RE.sub("", cleaned).lower()
     if len(cleaned) < 2:
@@ -90,7 +147,7 @@ def _to_char_bigrams(text: str) -> set[str]:
 
 
 def calc_bigram_similarity(text_a: str, text_b: str) -> float:
-    """计算两段快讯文本的 Bigram Jaccard 相似度（0.0 ~ 1.0）。"""
+    """计算两段快讯文本的 Bigram Jaccard 字面相似度。"""
     bg_a = _to_char_bigrams(text_a)
     bg_b = _to_char_bigrams(text_b)
     if not bg_a or not bg_b:
@@ -100,92 +157,144 @@ def calc_bigram_similarity(text_a: str, text_b: str) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def is_near_duplicate(candidate_text: str, reference_texts: list[str], threshold: float = 0.50) -> bool:
+def prepare_and_dedup_candidates(
+    pending_rows: list[dict],
+    repo: NewsRepository,
+    embed_client: EmbeddingClient | None,
+    *,
+    sim_threshold: float = 0.84,
+    lookback_hours: int = 8,
+    max_batch_llm: int = 24,
+) -> tuple[list[dict], list[tuple[int, str, bool]]]:
     """
-    判断当前快讯是否与近期已推送或同批次已入选的快讯报道同一件事。
-    阈值设为 0.50：实测同一部委公告被财联社与同花顺分别改写摘要时，二元组重合度通常在 0.55~0.85 之间。
+    执行【极简盘口噪音剔除 ➔ BAAI/bge-m3 前置批量向量化 ➔ 跨平台/跨语言语义同事件去重】完整漏斗。
+
+    输出：
+      `(unique_candidates, skipped_records)`
+      其中 `skipped_records` 每项为 `(item_id, skip_reason, drop_vector)`。
     """
-    for ref in reference_texts:
-        if calc_bigram_similarity(candidate_text, ref) >= threshold:
-            return True
-    return False
+    clean_rows: list[dict] = []
+    skipped: list[tuple[int, str, bool]] = []
 
+    # 按发布时间正序处理，确保同一事件中【最早首发】的电报被保留，后发跟风改写稿被折叠拦截
+    ordered_rows = sorted(pending_rows, key=lambda r: (str(r.get("published_at") or ""), int(r["id"])))
 
-def evaluate_local_rule_filter(title: str, content: str, *, is_vip: bool = False) -> tuple[bool, str]:
-    """
-    对单条快讯执行零成本本地规则初筛。
-    若该条电报已被财联社编辑标红(level A/B)或华尔街见闻标红(score>=2)，只要不属于盘中涨跌异动噪音，即直接保送大模型终审。
-    返回:
-      (是否放行送审大模型, 放行或拦截原因说明)
-    """
-    full_text = f"{title} {content}"
+    for row in ordered_rows:
+        rid = int(row["id"])
+        is_noise, reason = is_obvious_market_noise(
+            row["title"],
+            row["content"],
+            is_vip=bool(row.get("is_vip")),
+        )
+        if is_noise:
+            skipped.append((rid, reason, True))
+        else:
+            clean_rows.append(row)
 
-    # 常规公开市场小额逆回购且利率维持不变属于每日例行公事，直接拦截防干扰
-    if "逆回购操作" in full_text and ("保持不变" in full_text or "与上期持平" in full_text):
-        return False, "央行常规等利率逆回购例行播报"
+    if not clean_rows:
+        return [], skipped
 
-    # 命中盘中涨跌异动、龙虎榜、互动易等流水账黑名单时直接拦截
-    for noise_kw in NOISE_PATTERNS:
-        if noise_kw in full_text:
-            return False, f"命中盘口流水账过滤词:{noise_kw}"
+    # 优先走【BAAI/bge-m3 向量前置】编码与余弦语义去重
+    if embed_client is not None and embed_client.is_configured():
+        try:
+            embed_inputs = [
+                build_flash_embed_text(
+                    source_name=r["source_name"],
+                    title=r["title"],
+                    content=r["content"],
+                )
+                for r in clean_rows
+            ]
+            vec_results = embed_client.embed_texts(embed_inputs, batch_size=20)
+            dim = vec_results[0][1]
 
-    # 源平台编辑官方标红的重点快讯无条件放行，杜绝新概念词未入词库导致漏报
-    if is_vip:
-        return True, "官方编辑标红重点快讯直通"
+            # 先读取过去 lookback_hours 小时已入库的参考向量（排除当前待处理批次自身）
+            batch_id_set = {int(r["id"]) for r in clean_rows}
+            hist_refs = repo.get_recent_flash_vectors(
+                embed_client.model,
+                dim,
+                hours=lookback_hours,
+                exclude_ids=batch_id_set,
+            )
 
-    # 过短的一句话碎片资讯且不含核心政策词，通常无独立推演价值
-    if len(content.strip()) < 22:
-        return False, "正文过短碎片消息"
+            ref_meta: list[dict] = list(hist_refs)
+            ref_vecs: list[np.ndarray] = [
+                np.frombuffer(h["embedding"], dtype=np.float16).astype(np.float32)
+                for h in hist_refs
+            ]
 
-    # 命中核心宏观/产业催化/主线赛道关键词则放行送入大模型做深度定级与板块推演
-    for hv_kw in HIGH_VALUE_KEYWORDS:
-        if hv_kw.lower() in full_text.lower():
-            return True, f"命中高价值信号词:{hv_kw}"
+            accepted_rows: list[dict] = []
+            vectors_to_save: list[tuple[int, bytes, int]] = []
 
-    return False, "未命中宏观政策或核心产业催化词库"
+            for row, (vec_bytes, v_dim) in zip(clean_rows, vec_results):
+                rid = int(row["id"])
+                cand_vec = np.frombuffer(vec_bytes, dtype=np.float16).astype(np.float32)
 
+                is_dup = False
+                dup_reason = ""
+                if ref_vecs:
+                    ref_mat = np.vstack(ref_vecs)
+                    sims = ref_mat @ cand_vec
+                    # 从相似度最高的参考新闻依次核对（若最高分主体冲突则看次高分）
+                    hit_indices = np.flatnonzero(sims >= sim_threshold)
+                    if len(hit_indices) > 0:
+                        sorted_hits = sorted(hit_indices, key=lambda idx: float(sims[idx]), reverse=True)
+                        for h_idx in sorted_hits:
+                            ref_item = ref_meta[h_idx]
+                            if not has_conflicting_subject(
+                                row["title"],
+                                row["content"],
+                                ref_item["title"],
+                                ref_item["content"],
+                            ):
+                                is_dup = True
+                                dup_reason = (
+                                    f"前置向量识别同事件改写重复(sim={float(sims[h_idx]):.2f}, "
+                                    f"同#{ref_item['id']} {ref_item['source_name']})"
+                                )
+                                break
 
-def filter_batch_for_llm(
-    new_rows: list[dict],
-    recent_high_texts: list[str],
-    max_batch_llm: int = 15,
-) -> tuple[list[dict], list[tuple[int, str]]]:
-    """
-    对本轮新入库的快讯执行【本地规则初筛 + 跨平台近似防重】。
+                if is_dup:
+                    skipped.append((rid, dup_reason, True))
+                else:
+                    accepted_rows.append(row)
+                    vectors_to_save.append((rid, vec_bytes, v_dim))
+                    ref_meta.append(row)
+                    ref_vecs.append(cand_vec)
 
-    输入:
-      new_rows: 本轮首次写入 SQLite 的快讯字典列表（含 id, title, content）
-      recent_high_texts: 库中最近 4 小时已推送或已评为 S/A 级的文本列表
-      max_batch_llm: 单轮最多送入大模型的候选上限（防止长期停机重启后瞬间积压过多请求）
-    输出:
-      (通过初筛待送审 LLM 的快讯列表, 被拦截的 (id, 原因) 列表)
-    """
-    passed: list[dict] = []
-    skipped: list[tuple[int, str]] = []
-    running_refs = list(recent_high_texts)
+            # 仅将确认为唯一首发事件的纯净原文向量持久化入库
+            if vectors_to_save:
+                repo.save_flash_vectors_batch(embed_client.model, vectors_to_save)
 
-    for row in new_rows:
-        item_id = int(row["id"])
-        combined_txt = f"{row['title']} {row['content']}"
-        is_vip_flag = bool(row.get("is_vip"))
+            if len(accepted_rows) > max_batch_llm:
+                # 若单轮积压过多，保留最新的 max_batch_llm 条过筛（其余已存好向量，静默归档不丢数据）
+                overflow = accepted_rows[:-max_batch_llm]
+                accepted_rows = accepted_rows[-max_batch_llm:]
+                for ov in overflow:
+                    skipped.append((int(ov["id"]), f"超出单轮过筛上限({max_batch_llm})已前置存向量归档", False))
 
-        ok, reason = evaluate_local_rule_filter(row["title"], row["content"], is_vip=is_vip_flag)
-        if not ok:
-            skipped.append((item_id, reason))
+            return accepted_rows, skipped
+        except Exception as exc:
+            logger.warning("前置向量去重接口暂不可用，自动降级至本地字面查重兜底: %s", exc)
+
+    # 降级兜底：未配向量密钥或远端短暂抖动时使用本地字符 Bigram 字面去重
+    recent_texts = repo.get_recent_pushed_or_high_texts(hours=6)
+    running_refs = list(recent_texts)
+    fallback_accepted: list[dict] = []
+
+    for row in clean_rows:
+        rid = int(row["id"])
+        combined = f"{row['title']} {row['content']}"
+        if any(calc_bigram_similarity(combined, ref) >= 0.50 for ref in running_refs):
+            skipped.append((rid, "跨平台字面近似重复快讯（降级查重）", True))
             continue
+        fallback_accepted.append(row)
+        running_refs.append(combined)
 
-        if is_near_duplicate(combined_txt, running_refs):
-            skipped.append((item_id, "跨平台近似重复快讯（近期已有同事件报道）"))
-            continue
-
-        passed.append(row)
-        running_refs.append(combined_txt)
-
-    # 若单轮合格候选超出上限，保留最新发布的 max_batch_llm 条送审，其余归档备查
-    if len(passed) > max_batch_llm:
-        overflow = passed[max_batch_llm:]
-        passed = passed[:max_batch_llm]
+    if len(fallback_accepted) > max_batch_llm:
+        overflow = fallback_accepted[:-max_batch_llm]
+        fallback_accepted = fallback_accepted[-max_batch_llm:]
         for ov in overflow:
-            skipped.append((int(ov["id"]), f"超出单轮送审上限({max_batch_llm})延后归档"))
+            skipped.append((int(ov["id"]), f"超出单轮过筛上限({max_batch_llm})归档", False))
 
-    return passed, skipped
+    return fallback_accepted, skipped

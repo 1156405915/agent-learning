@@ -120,17 +120,11 @@ def build_flash_embed_text(
     source_name: str,
     title: str,
     content: str,
-    sectors_text: str = "",
-    impact_reason: str = "",
 ) -> str:
     """
-    拼接单条 7×24 财经电报的向量化输入文本。
-    同时融合电报原文与大模型推演出的受影响板块/传导逻辑，使隐含产业链影响的快讯也能被语义搜出。
+    基于 100% 原始快讯标题与正文拼接向量化输入文本（不做任何大模型二手修饰，支持采集入库第一时间前置生成向量）。
     """
-    extra = ""
-    if sectors_text or impact_reason:
-        extra = f"\n受影响板块与传导逻辑：{sectors_text} {impact_reason}".strip()
-    full = f"【{source_name}】{title.strip()}\n{content.strip()}{extra}"
+    full = f"【{source_name}】{title.strip()}\n{content.strip()}"
     return full[:MAX_EMBED_INPUT_CHARS]
 
 
@@ -149,7 +143,7 @@ class EmbeddingClient:
         """检查是否已配置真实可用的 Embedding API 密钥。"""
         return bool(
             self.api_key
-            and not self.api_key.startswith("sk-在这里")
+            and not self.api_key.startswith(("sk-在这里", "pk-在这里"))
             and self.base_url
             and self.model
         )
