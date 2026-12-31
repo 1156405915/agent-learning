@@ -67,8 +67,13 @@ def build_help_card_markdown() -> str:
 
 
 def _handle_t0_query(code: str, explicit_shares: int | None, repo: NewsRepository) -> tuple[str, str, str]:
-    """测算单只股票或 ETF 的实时分时黄线乖离与下一交易日做 T 高抛低吸网格，返回卡片三元组。"""
-    from quant.intraday_t0_helper import calc_cdp_atr_grid, to_full_symbol
+    """测算单只股票或 ETF 的 v2.0 自适应近端分位重锚网格、新闻催化联动与分时黄线乖离，返回飞书交互卡片三元组。"""
+    from quant.intraday_t0_helper import (
+        calc_a_share_t0_fee,
+        calc_cdp_atr_grid,
+        fmt_px,
+        to_full_symbol,
+    )
 
     shares = explicit_shares
     saved_cost = 0.0
@@ -78,38 +83,54 @@ def _handle_t0_query(code: str, explicit_shares: int | None, repo: NewsRepositor
                 shares = int(h["shares"])
                 saved_cost = float(h["cost_price"] or 0.0)
                 break
-    total_shares = shares if (shares and shares > 0) else 1000
+
+    full_sym = to_full_symbol(code)
+    grid = calc_cdp_atr_grid(full_sym)
+    q = grid["quote"]
+    dec = grid["decimals"]
+    anc = grid["anchor_px"]
+    bc = grid["base_close"]
+
+    default_shares = 10000 if grid["is_etf_bond"] and q["price"] < 2.0 else 1000
+    total_shares = shares if (shares and shares > 0) else default_shares
     t_shares = max(100, (int(total_shares * 0.35) // 100) * 100) if total_shares >= 200 else 100
 
-    grid = calc_cdp_atr_grid(to_full_symbol(code))
-    q = grid["quote"]
-    bc = grid["base_close"]
     vwap_bias = (q["price"] - q["vwap"]) / q["vwap"] * 100.0 if q["vwap"] > 0 else 0.0
-    trend_tip = "🟢 多头占优（宜先低吸后高抛 正T）" if bc >= grid["ma20"] else "🟡 均线下弱势（宜冲高先卖后接回 倒T）"
+    if grid["is_bull_trend"]:
+        trend_tip = "🟢 多头占优（网格已上倾：宜回踩低吸做 **正T** 为主，防过早卖飞）"
+    elif grid["is_bear_trend"]:
+        trend_tip = "🟡 均线下弱势（网格已下倾：宜反抽优先 **倒T先卖** 降成本，低吸严等拐头）"
+    else:
+        trend_tip = "🔵 震荡箱体（脉冲偏离黄线滞涨高抛、急杀止跌拐头低吸）"
 
     pnl_line = ""
     if saved_cost > 0:
         pnl_yuan = (q["price"] - saved_cost) * total_shares
         pnl_pct = (q["price"] / saved_cost - 1.0) * 100.0
-        pnl_line = f"**💰 持仓盈亏**：成本 `{saved_cost:.2f}` ➔ 浮盈亏 **`{pnl_yuan:+.0f} 元 ({pnl_pct:+.2f}%)`**\n"
+        pnl_line = f"**💰 持仓盈亏**：成本 `{fmt_px(saved_cost, dec)}` ➔ 浮盈亏 **`{pnl_yuan:+.0f} 元 ({pnl_pct:+.2f}%)`**\n"
 
-    expected_net = (grid["sell_1"] - grid["cdp"]) * t_shares - grid["sell_1"] * t_shares * 0.0007
+    fee_est = calc_a_share_t0_fee(grid["sell_1"], anc, t_shares, grid["is_etf_bond"])
+    expected_net = (grid["sell_1"] - anc) * t_shares - fee_est
+    news_summary = grid["news_catalyst"]["summary"]
+
     body = (
-        f"**📌 实时盘口**：现价 **`{q['price']:.2f}`** (`{q['pct']:+.2f}%`) ｜ 分时黄线(VWAP) `{q['vwap']:.2f}` (偏离 `{vwap_bias:+.2f}%`)\n"
+        f"**📌 实时盘口**：现价 **`{fmt_px(q['price'], dec)}`** (`{q['pct']:+.2f}%`) ｜ "
+        f"分时黄线 `{fmt_px(q['vwap'], dec)}` (偏离 `{vwap_bias:+.2f}%`，阈值 `±{grid['vwap_trigger_pct']:.2f}%`)\n"
         f"{pnl_line}"
-        f"**📏 股性波幅**：14日均波幅 `{grid['atr14']:.2f}元 ({grid['atr_pct']:.1f}%/天)` ｜ MA20 `{grid['ma20']:.2f}`\n"
+        f"**📏 真实股性**：近端日内中位全振幅 `{grid['recent_amp_pct']:.2f}%` *(14日ATR `{grid['atr_pct']:.1f}%`)* ｜ MA20 `{fmt_px(grid['ma20'], dec)}`\n"
         f"**🧭 趋势定调**：{trend_tip}\n"
-        f"**📦 机动仓位**：底仓 `{total_shares}` 股 ➔ 建议单笔做 T **`{t_shares} 股`**（预估半程净差价 `~{expected_net:.0f} 元`）\n"
+        f"**📰 新闻联动**：{news_summary}\n"
+        f"**📦 机动仓位**：底仓 `{total_shares}` ➔ 单笔做 T **`{t_shares}`**（预估单趟净利 `~{expected_net:.1f} 元`）\n"
         "---\n"
-        f"🎯 **做 T 挂单参考区间** *(基准: {grid['base_date']} 收 {bc:.2f})*\n"
-        f"• 🔴 第二重压高抛：**`{grid['sell_2']:.2f}`** (`{(grid['sell_2']/bc-1)*100:+.2f}%`)\n"
-        f"• 🟠 **第一常规高抛：`{grid['sell_1']:.2f}`** (`{(grid['sell_1']/bc-1)*100:+.2f}%`)\n"
-        f"• ⚪ **日内平 T 中轴：`{grid['cdp']:.2f}`**\n"
-        f"• 🟢 **第一常规低吸：`{grid['buy_1']:.2f}`** (`{(grid['buy_1']/bc-1)*100:+.2f}%`)\n"
-        f"• 🔵 第二深水低吸：**`{grid['buy_2']:.2f}`** (`{(grid['buy_2']/bc-1)*100:+.2f}%`)"
+        f"🎯 **v2.0 自适应做 T 区间** *[{grid['anchor_mode']}]*\n"
+        f"• 🔴 第二强压高抛：**`{fmt_px(grid['sell_2'], dec)}`** *(较中轴 `{(grid['sell_2']/anc-1)*100:+.2f}%` / 较昨收 `{(grid['sell_2']/bc-1)*100:+.2f}%`)*\n"
+        f"• 🟠 **第一常规高抛：`{fmt_px(grid['sell_1'], dec)}`** *(较中轴 `{(grid['sell_1']/anc-1)*100:+.2f}%`)* ➔ 脉冲触带拐头卖\n"
+        f"• ⚪ **动态平 T 中轴：`{fmt_px(grid['cdp'], dec)}`** *(回踩分时黄线或中轴落袋)*\n"
+        f"• 🟢 **第一常规低吸：`{fmt_px(grid['buy_1'], dec)}`** *(较中轴 `{(grid['buy_1']/anc-1)*100:+.2f}%`)* ➔ 急杀止跌拐头买\n"
+        f"• 🔵 第二深水低吸：**`{fmt_px(grid['buy_2'], dec)}`** *(较中轴 `{(grid['buy_2']/anc-1)*100:+.2f}%` / 较昨收 `{(grid['buy_2']/bc-1)*100:+.2f}%`)*"
     )
     tpl = "red" if q["pct"] > 0 else ("green" if q["pct"] < 0 else "blue")
-    return f"⚡ 日内做 T 作战卡：{q['name']} ({q['code']})", tpl, body
+    return f"⚡ v2.0 日内做 T 作战卡：{q['name']} ({q['code']})", tpl, body
 
 
 def _fetch_latest_stock_headline(code: str) -> str:
@@ -130,15 +151,15 @@ def _fetch_latest_stock_headline(code: str) -> str:
 
 
 def _handle_portfolio_overview(repo: NewsRepository) -> tuple[str, str, str]:
-    """汇总用户全部持仓股的实时涨跌、账面盈亏、做 T 高低位与最新个股新闻。"""
-    from quant.intraday_t0_helper import calc_cdp_atr_grid, to_full_symbol
+    """汇总用户全部持仓股/ETF 的实时涨跌、账面盈亏、v2.0 自适应做 T 高低位及最新资讯催化。"""
+    from quant.intraday_t0_helper import calc_cdp_atr_grid, fmt_px, to_full_symbol
 
     holdings = repo.list_holdings()
     if not holdings:
         return (
             "💼 我的持仓总览（当前为空）",
             "blue",
-            "你还没有录入任何持仓股票。\n\n👉 直接回复格式：**`持仓 301536 1000 90.5`**（代码 股数 成本价）即可秒级添加！",
+            "你还没有录入任何持仓股票或 ETF。\n\n👉 直接回复格式：**`持仓 301536 1000 78.5`** 或 **`持仓 515880 10000 0.368`** 即可秒级添加！",
         )
 
     blocks: list[str] = []
@@ -153,9 +174,11 @@ def _handle_portfolio_overview(repo: NewsRepository) -> tuple[str, str, str]:
         try:
             grid = calc_cdp_atr_grid(to_full_symbol(code))
             q = grid["quote"]
+            dec = grid["decimals"]
             mkt_val = q["price"] * shares
             total_mkt_val += mkt_val
             headline = _fetch_latest_stock_headline(code)
+            news_cat = grid["news_catalyst"]
 
             cost_str = "未设成本"
             if cost > 0:
@@ -163,13 +186,14 @@ def _handle_portfolio_overview(repo: NewsRepository) -> tuple[str, str, str]:
                 pnl = (q["price"] - cost) * shares
                 total_pnl += pnl
                 pnl_pct = (q["price"] / cost - 1.0) * 100.0
-                cost_str = f"成本 `{cost:.2f}` ➔ **`{pnl:+.0f}元 ({pnl_pct:+.2f}%)`**"
+                cost_str = f"成本 `{fmt_px(cost, dec)}` ➔ **`{pnl:+.0f}元 ({pnl_pct:+.2f}%)`**"
 
+            cat_line = f" ｜ {news_cat['summary']}" if news_cat["hits"] else ""
             blocks.append(
-                f"**{idx}. {q['name']} (`{code}`)** ｜ `{shares}股`\n"
-                f"• 现价：**`{q['price']:.2f}`** (`{q['pct']:+.2f}%`) ｜ 分时黄线 `{q['vwap']:.2f}` ｜ {cost_str}\n"
-                f"• 做T区间：高抛 **`{grid['sell_1']:.2f}`** / 中轴 `{grid['cdp']:.2f}` / 低吸 **`{grid['buy_1']:.2f}`**\n"
-                f"• 最新资讯：{headline}"
+                f"**{idx}. {q['name']} (`{code}`)** ｜ `{shares}`\n"
+                f"• 现价：**`{fmt_px(q['price'], dec)}`** (`{q['pct']:+.2f}%`) ｜ 分时黄线 `{fmt_px(q['vwap'], dec)}` ｜ {cost_str}\n"
+                f"• v2.0做T：高抛 **`{fmt_px(grid['sell_1'], dec)}`** / 中轴 `{fmt_px(grid['cdp'], dec)}` / 低吸 **`{fmt_px(grid['buy_1'], dec)}`**\n"
+                f"• 最新资讯：{headline}{cat_line}"
             )
         except Exception as exc:
             blocks.append(f"**{idx}. {h['name'] or code} (`{code}`)**：行情拉取异常 ({exc})")
@@ -458,17 +482,24 @@ def process_feishu_command(raw_text: str, chat_id: str, cfg: Settings) -> None:
     m_add = _HOLD_ADD_RE.match(text)
     if m_add:
         code, shares_s, cost_s = m_add.group(1), m_add.group(2), m_add.group(3)
-        from quant.intraday_t0_helper import fetch_realtime_quote_and_vwap, to_full_symbol
+        from quant.intraday_t0_helper import (
+            fetch_realtime_quote_and_vwap,
+            fmt_px,
+            get_price_decimals,
+            to_full_symbol,
+        )
 
-        q = fetch_realtime_quote_and_vwap(to_full_symbol(code))
+        full_sym = to_full_symbol(code)
+        dec = get_price_decimals(full_sym)
+        q = fetch_realtime_quote_and_vwap(full_sym)
         shares = int(shares_s)
         cost = float(cost_s) if cost_s else 0.0
         repo.upsert_holding(code, q["name"], shares, cost)
-        cost_desc = f"`{cost:.2f} 元`" if cost > 0 else "`未填`"
+        cost_desc = f"`{fmt_px(cost, dec)} 元`" if cost > 0 else "`未填`"
         notifier.send_card(
             f"✅ 已更新持仓：{q['name']} ({code})",
-            f"• **持仓股数**：`{shares} 股`\n• **持仓成本**：{cost_desc}\n• **当前现价**：`{q['price']:.2f} 元 ({q['pct']:+.2f}%)`\n\n"
-            f"👉 直接回复 **`持仓`** 可一键查看所有持仓盈亏、做T区间与排雷资讯；回复 **`{code}`** 查看详细做T卡。",
+            f"• **持仓数量**：`{shares}`\n• **持仓成本**：{cost_desc}\n• **当前现价**：`{fmt_px(q['price'], dec)} 元 ({q['pct']:+.2f}%)`\n\n"
+            f"👉 直接回复 **`持仓`** 可一键查看所有持仓盈亏、v2.0做T区间与排雷资讯；回复 **`{code}`** 查看详细做T卡。",
             header_template="green",
             receive_id=chat_id,
             receive_id_type="chat_id",
