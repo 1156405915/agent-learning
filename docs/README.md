@@ -13,8 +13,9 @@
 | **架构总览** | [v2.0 单容器投研与 Hybrid RAG 架构](architecture.md) | 单容器双线程共生（`APScheduler` + `Feishu WS`）、`SQLite float16` 向量存储、`NumPy` 流式余弦检索 + `FTS5` 加权 RRF 融合、40G 磁盘分级 TTL 防爆 |
 | **Agent 01** | [每日新闻简报 Agent](agents/01-daily-news.md) | 早期 RSSHub 多源并发采集、三栏去重与防幻觉简报生成（可按需启停） |
 | **Agent 02** | [7×24 快讯入库与突发重磅推送](agents/02-telegraph-monitor.md) | 财联社/华尔街见闻/同花顺/富途 **四源原生直连**（100% 原文链接 + `is_vip` 官方标红）、三级省 Token 漏斗、DeepSeek 板块推演、高优电报自动向量化、`23:30~07:30` 静默 |
-| **Agent 03** | [飞书长连接双向指令中心](agents/03-feishu-bot.md) | 零公网域名/零穿透 WebSocket 双向交互：支持 `版块 消费呢` 等任意口语化 AI 向量问答、`搜 <语义/代码>`、`知识库`、`301536` 做 T 卡、`持仓` 体检、`选股` |
-| **Agent 04** | [深度长文同步、90天回溯与向量混合检索](agents/04-depth-sync-fts5.md) | 东财券商行业研报（带 PDF）+ 第一财经深度 + 华尔街见闻长文（含👑**《追风交易台》/外资大行研报**永久珍藏）、90 天礼貌限速断点回溯、段落切片 + `BAAI/bge-m3` 混合检索 |
+| **Agent 03** | [飞书长连接双向网关配置](agents/03-feishu-bot.md) | 零公网域名/零穿透 `lark-oapi` WebSocket 纯传输网关（`<140` 行）、`message_id` 幂等防重与飞书开放平台配置清单 |
+| **Agent 04** | [深度长文同步、90天回溯与纯向量检索](agents/04-depth-sync-fts5.md) | 东财券商行业研报（带 PDF）+ 第一财经深度 + 华尔街见闻长文（含👑**《追风交易台》/外资大行研报**永久珍藏）、90 天礼貌限速断点回溯、`BAAI/bge-m3` 纯向量检索 |
+| **Agent 05** | [交互式投研与量化主脑深度拆解](agents/05-assistant-agent.md) | 自研 `agents/assistant` 纯原生 Function Calling 引擎：8 大原子工具箱、中文证券名反查、多工具多线程真并发、两级大 JSON 预算瘦身与多轮会话记忆全流程走读 |
 | **量化工具箱** | [A 股量化回测与实盘辅助引擎](quant/01-quant-toolkit.md) | 策略⑥全 A 股 ~3,950 只年报+季报双重排雷小市值选股（5 年回测 `+341.99%`）、日内 `CDP+ATR+VWAP` 做 T 挂单测算与 1 分钟级零未来函数回放、六大策略 PK |
 | **基础设施** | [RSSHub & SearXNG 内网隔离排障笔记](infra/rsshub-searxng.md) | Docker 自定义网络 DNS 机制、Dify `ssrf_proxy` 排障与服务解耦复盘 |
 | **演进规划** | [待办与演进路线 (TODO)](todo.md) | 移动端 H5「历史重磅快讯墙」与飞书卡片双链接联动方案 |
@@ -53,7 +54,11 @@ python scripts/backfill_depth_history.py
 # 一键将库内历史存量长文与高优快讯批量补齐 BAAI/bge-m3 语义向量
 python scripts/backfill_embeddings.py
 
-# 前台独立调试飞书长连接双向机器人
+# 本地终端免登飞书直接与 DeepSeek 投研主脑对话（调试工具调度与多轮记忆）
+python main.py chat "星宸科技今天怎么做T？"
+python main.py chat
+
+# 前台独立调试飞书长连接双向网关
 python main.py bot
 ```
 

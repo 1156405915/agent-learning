@@ -73,12 +73,41 @@ def _safe_scheduled_run(agent_name: str) -> None:
 
 
 def cmd_bot() -> int:
-    """单独在前台启动飞书长连接双向指令中心，便于本地交互联调。"""
+    """单独在前台启动飞书长连接双向网关，便于本地交互联调。"""
     from core.bot.feishu_ws import FeishuBotServer
 
     settings = Settings.from_env()
     bot_server = FeishuBotServer(settings)
     bot_server.start_blocking()
+    return 0
+
+
+def cmd_chat(prompt: str | None) -> int:
+    """
+    本地终端直接与 `agents.assistant` 主脑对话（无需登录飞书即可调试工具调度与多轮记忆）。
+    传入单句文本时执行单次推理并退出；不传参数时进入交互式多轮对话终端。
+    """
+    from agents.assistant import InvestmentAssistantAgent
+
+    agent = InvestmentAssistantAgent(Settings.from_env())
+    if prompt:
+        reply = agent.handle_message(prompt, session_id="cli-once", progress_callback=print)
+        print(f"\n========== {reply.card_title} ==========\n{reply.markdown_body}\n")
+        return 0
+
+    print("🤖 已进入本地投研 Agent 多轮交互终端（输入 'exit' 或按 Ctrl+C 退出，输入 'reset' 清空记忆）：")
+    while True:
+        try:
+            user_in = input("\n你 > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已退出对话。")
+            break
+        if user_in.lower() in ("exit", "quit", "q"):
+            break
+        if not user_in:
+            continue
+        reply = agent.handle_message(user_in, session_id="cli-repl", progress_callback=print)
+        print(f"\n---------- {reply.card_title} ----------\n{reply.markdown_body}")
     return 0
 
 
@@ -166,7 +195,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="仅采集模式：只测试数据源拉取、清洗与去重，不调用 LLM 与飞书",
     )
 
-    subparsers.add_parser("bot", help="单独启动飞书长连接双向指令中心（前台常驻监听）")
+    subparsers.add_parser("bot", help="单独启动飞书长连接双向网关（前台常驻监听）")
+
+    chat_parser = subparsers.add_parser("chat", help="在终端直接与 DeepSeek 投研主脑 Agent 对话（支持工具调用）")
+    chat_parser.add_argument("prompt", nargs="?", default=None, help="可选：单句提问文本；留空则进入交互式多轮终端")
 
     serve_parser = subparsers.add_parser("serve", help="启动常驻定时调度器 + 飞书双向机器人（Docker 容器默认入口）")
     serve_parser.add_argument(
@@ -193,6 +225,8 @@ def main() -> int:
         return cmd_run(args.agent, dry_run=args.dry_run, collect_only=args.collect_only)
     if args.command == "bot":
         return cmd_bot()
+    if args.command == "chat":
+        return cmd_chat(args.prompt)
     if args.command == "serve":
         return cmd_serve(args.config, disable_bot=args.no_bot)
     return 1

@@ -16,3 +16,16 @@
   * **零新增容器与依赖**：复用 `main.py serve` 进程，通过 Python 标准库 `ThreadingHTTPServer` 启动轻量只读 Web 守护线程（如监听 `8088` 端口），内存增量 `< 5MB`；
   * **安全与隐私隔离**：仅只读查询 `data/news.db` 中的公开快讯表 `news_flashes`，与个人持仓表 `portfolio_holdings` 物理隔离；
   * **增强交互**：支持顶部搜索框与 `[仅看已推送 / 查看含夜间静默期的全部 S&A 级]` 快捷切换开关；`.env` 新增 `PUBLIC_H5_BASE_URL` 配置项，`docker-compose.yml` 暴露对应端口。
+
+---
+
+### 2. 交互式主脑 Agent（`agents/assistant`）进阶与实战能力演进
+* **已完成落地（✅）**：
+  * ✅ **多 `tool_calls` 多线程并发执行（Parallel Tool Execution）**：`InvestmentAssistantAgent` 内置 `ThreadPoolExecutor`，同一轮并行工具调用并发拉取并按原序归并，耗时压缩至单工具最慢耗时；
+  * ✅ **工具返回体积预算控制与跨步自动瘦身（Tool Output Compaction）**：单次工具输出限制在 `5,200` 字符预算内（结构化保留代码/价格/链接骨架），进入第 2+ 步工具调用前自动将前序已消费的大体积 `role="tool"` JSON 折叠至 `<=1,100` 字符。
+* **待开发清单（📝 按需推进）**：
+  1. **单股基本面 + 上市公司正式公告排雷工具（`inspect_stock_fundamentals_and_notices`）**：穿透最新财报核心指标、估值、主营与近期正式公告（抓减持/解禁/问询函/预增）及日 K 中期支撑压力；
+  2. **全市场大盘情绪温度计工具（`get_market_thermometer`）**：统计两市成交放缩量、涨跌家数比、涨跌停比与昨板溢价，作为进攻策略总开关；
+  3. **个人交易纪律与自选观察池长期记忆（`user_preferences`）**：持久化记录用户止损铁律、仓位风格与关注池；
+  4. **持仓盘中拐点提醒 & 盘后专属复盘主动推送（Proactive Agent）** 与 **飞书单张卡片原地实时状态刷新（Patch Card）**；
+  5. **`@register_tool` 装饰器自动反射注册**：待工具数量扩展至 `15+` 个时引入基于签名与类型注解的 Schema 自动生成。

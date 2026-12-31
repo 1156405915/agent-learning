@@ -123,3 +123,90 @@ class LLMClient:
                     time.sleep(2 * attempt)
 
         raise RuntimeError(f"LLM 调用失败（model={target_model}, 已重试 {max_retries} 次）: {last_exc}") from last_exc
+
+    def chat_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        *,
+        model: str | None = None,
+        temperature: float = 0.2,
+        timeout: int = 120,
+        max_retries: int = 2,
+    ) -> dict:
+        """
+        支持多轮消息历史与 OpenAI 原生 Function Calling (`tools`) 的智能体对话接口。
+
+        输出：
+          标准化的 assistant 消息字典：`{"role": "assistant", "content": str, "tool_calls": list[dict]}`。
+          当 `tool_calls` 非空时，调用方执行对应工具并将 `role="tool"` 结果追加回 `messages` 进入下一轮推理。
+        """
+        if not self.is_configured():
+            raise ValueError("未配置有效的大模型 LLM_API_KEY，请在 .env 文件中设置后再运行。")
+
+        target_model = model or self.default_model
+        endpoint = f"{self.base_url}/chat/completions"
+        payload: dict = {
+            "model": target_model,
+            "temperature": temperature,
+            "messages": messages,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        last_exc: Exception | None = None
+        for attempt in range(1, max_retries + 2):
+            start_ts = time.monotonic()
+            try:
+                resp = requests.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout,
+                )
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt <= max_retries:
+                    logger.warning(
+                        "Agent LLM 接口返回 %s（model=%s, 第 %s 次尝试），等待后重试...",
+                        resp.status_code,
+                        target_model,
+                        attempt,
+                    )
+                    time.sleep(2 * attempt)
+                    continue
+
+                resp.raise_for_status()
+                data = resp.json()
+                elapsed = time.monotonic() - start_ts
+                usage = data.get("usage") or {}
+                msg = data["choices"][0]["message"]
+                tool_calls = msg.get("tool_calls") or []
+                logger.info(
+                    "Agent LLM 推理完成 | model=%s | elapsed=%.1fs | tool_calls=%s | prompt_tokens=%s | completion_tokens=%s",
+                    target_model,
+                    elapsed,
+                    len(tool_calls),
+                    usage.get("prompt_tokens", "-"),
+                    usage.get("completion_tokens", "-"),
+                )
+                raw_content = msg.get("content") or ""
+                clean_content = _THINK_BLOCK_RE.sub("", raw_content).strip()
+                out_msg: dict = {
+                    "role": "assistant",
+                    "content": clean_content,
+                }
+                if tool_calls:
+                    out_msg["tool_calls"] = tool_calls
+                return out_msg
+            except (requests.RequestException, KeyError, IndexError) as exc:
+                last_exc = exc
+                if attempt <= max_retries:
+                    logger.warning("Agent LLM 请求异常（第 %s 次尝试）: %s，即将重试...", attempt, exc)
+                    time.sleep(2 * attempt)
+
+        raise RuntimeError(f"Agent LLM 调用失败（model={target_model}, 已重试 {max_retries} 次）: {last_exc}") from last_exc

@@ -22,10 +22,10 @@ flowchart TB
       AG_DEP["depth_sync (0 * * * *)<br/>URL差集比对 -> 正文清洗 -> 追风交易台标记"]
     end
 
-    subgraph Thread2["守护线程: FeishuBotServer (lark-oapi WebSocket)"]
-      WS["WebSocket 长连接监听<br/>message_id 幂等防重 (<1ms ACK)"]
-      POOL["异步指令工作池 (3 Workers)<br/>做T卡 / 持仓排雷 / 全A选股 / 语义秒搜 / 自由问答"]
-      WS --> POOL
+    subgraph Thread2["守护线程: FeishuBotServer 纯收发网关 + assistant 主脑"]
+      WS["core/bot/feishu_ws.py<br/>WebSocket 监听 & message_id 幂等防重"]
+      AST["agents/assistant/ (DeepSeek Tool-Calling 主脑)<br/>SessionMemory 多轮记忆 + 8 大原子工具并行/串联调度"]
+      WS --> AST
     end
 
     subgraph Core["core/ 公共基础设施与 Hybrid RAG 检索引擎"]
@@ -62,7 +62,7 @@ flowchart TB
   SC_BF --> EMB & DB
 
   FEISHU <-->|"WSS 双向长连接 / HTTPS 卡片"| WS & FS
-  POOL --> Q_T0 & Q_SC & HYB & LLM & FS
+  AST --> Q_T0 & Q_SC & HYB & LLM & FS
   Q_SC --> QCACHE
 
   HYB <--> DB
